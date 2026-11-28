@@ -59,7 +59,7 @@ enum Watchdog {
                         Log.info("[看门狗] 主程序心跳超时 \(Int(hb?.age ?? 0)) 秒，强制结束 pid=\(pid)")
                         kill(pid, SIGKILL)
                     }
-                    PhysicalDisplays.restore(reason: "看门狗：主程序\(appExists ? "卡死" : "不在")")
+                    PhysicalDisplays.restore(reason: "看门狗：主程序\(appExists ? "卡死" : "不在")", waitForLock: false)
                 } else {
                     let lease = AudioReconnectLease.read(from: AudioReconnectWindow.markerURL)
                     let displayOnline = lease.map {
@@ -71,7 +71,7 @@ enum Watchdog {
                         lease: lease, heldDisplayOnline: displayOnline,
                         uptime: ProcessInfo.processInfo.systemUptime, disconnectLimit: uuGoneLimit)
                     if shouldRestore {
-                        PhysicalDisplays.restore(reason: "看门狗：UU 已断开但物理屏未恢复")
+                        PhysicalDisplays.restore(reason: "看门狗：UU 已断开但物理屏未恢复", waitForLock: false)
                     }
                 }
             }

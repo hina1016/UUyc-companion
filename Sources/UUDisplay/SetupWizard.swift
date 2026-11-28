@@ -168,7 +168,12 @@ struct DeviceRow: View {
                 TextField("高", value: sizeBinding(\.height), format: .number.grouping(.never))
                     .frame(width: 62)
                 Text("像素").foregroundStyle(.secondary)
-                Toggle("高清（HiDPI）", isOn: $cfg.hiDPI)
+                Picker("桌面缩放", selection: $cfg.hiDPI) {
+                    Text("原尺寸桌面（1×）").tag(false)
+                    Text("放大桌面（2× HiDPI）").tag(true)
+                }
+                .labelsHidden().fixedSize()
+                .help(cfg.hasSize ? cfg.sizeLabel : "原尺寸按填写的宽高显示；2× 将桌面宽高各减半。")
             }
             Spacer(minLength: 0)
         }

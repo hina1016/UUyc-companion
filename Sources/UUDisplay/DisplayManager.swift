@@ -4,8 +4,8 @@
 //              随后 WindowServer 在 GenerateModeListForDisplay 中 abort，系统注销重启。
 //      另：虚拟屏创建后约 1 秒、尚未完全上线时就释放，会让 WindowServer 显示配置卡死（所有事务 10 秒超时），
 //      因此释放前必须已上线且存活 ≥ 2.5 秒；超时后暂停拓扑变化，配置服务连续响应后再恢复。
-// 其他要点：虚拟屏只给一个模式且不改；GUI 主线程不能调 CGCompleteDisplayConfiguration（放 cgQueue）；
-//          物理屏是否被禁用以磁盘记录为准（看门狗可能在别的进程里已恢复）。
+// 其他要点：虚拟屏只声明一次模式，上线时校验系统的实际选择；布局事务放 cgQueue；
+//          以在线列表核实独占状态，磁盘记录只用于恢复曾禁用的屏幕。
 import CGVirtualDisplayBridge
 import CoreGraphics
 import Foundation
@@ -18,15 +18,28 @@ final class DisplayManager {
     private var shutdownCompletion: (() -> Void)?
     /// 是否应禁用物理屏（由 Coordinator 按设置与看门狗状态决定）
     var shouldDisablePhysical: () -> Bool = { false }
+    var canDisableForConnection: () -> Bool = { true }
     /// 异步显示状态变化时刷新菜单栏
     var onChange: (() -> Void)?
     /// 用户手动恢复后，本次连接内不再禁用
     private var physicalOverride = false
+    private var expectsPhysicalRecord = false
+    private var disableAttempts: [CGDirectDisplayID: [Date]] = [:]
+    private var lastObservedExclusive = false
 
     // 实际状态
     private var vd: CGVirtualDisplay?
     private(set) var current: DeviceConfig?
     private var mainSet = false
+    private var verifyingInitialMode = false
+    /// WindowServer 会在旧屏真正离线或物理屏关闭后，再次套用已保存的模式。
+    private struct TopologyModeCheck {
+        let expectedOffline: Set<CGDirectDisplayID>
+        let deadline: Date
+        var matchedSince: Date?
+        var attemptedCorrection = false
+    }
+    private var modeCheck: TopologyModeCheck?
     /// 换设备时的旧屏，等新屏成为主屏后释放
     private var retiring: [CGVirtualDisplay] = []
     private var retiringConfig: DeviceConfig?
@@ -83,17 +96,21 @@ final class DisplayManager {
     }
 
     var isActive: Bool { vd != nil }
+    var modeMatchesConfiguration: Bool {
+        guard mainSet, retiring.isEmpty, modeCheck == nil, let id = activeDisplayID, let current else { return false }
+        return VirtualDesktopMode.matches(id, current)
+    }
     var activeDisplayID: CGDirectDisplayID? { vd?.displayID }
     var canRetainForReconnect: Bool {
-        guard !busy, !wedged, !recovering, mainSet, let id = vd?.displayID,
+        guard !busy, !wedged, !recovering, modeCheck == nil, mainSet, let id = vd?.displayID,
               retiring.isEmpty, broken.isEmpty, DisplayManager.same(current, desired) else { return false }
         return onlineDisplayIDs()?.contains(id) == true
     }
     var isSettled: Bool { !busy }
     var physicalOff: Bool { PhysicalDisplays.pending != nil }
     var onlyVirtualDisplaysOnline: Bool {
-        guard let ids = onlineDisplayIDs(), !ids.isEmpty else { return false }
-        return ids.allSatisfy { Self.isVirtual($0) }
+        guard let id = activeDisplayID, let ids = onlineDisplayIDs() else { return false }
+        return ids == [id] && PhysicalDisplays.canPresent(id)
     }
 
     static func onlineDisplays() -> [CGDirectDisplayID] {
@@ -124,25 +141,37 @@ final class DisplayManager {
 
     func create(_ cfg: DeviceConfig) {
         shutdownFinished = false
-        if !DisplayManager.same(desired, cfg) { failedCfg = nil }
+        if !DisplayManager.same(desired, cfg) {
+            failedCfg = nil
+            modeCheck = nil
+        }
         desired = cfg
         kick()
     }
 
     func remove(completion: (() -> Void)? = nil) {
         desired = nil
+        modeCheck = nil
         failedCfg = nil
         physicalOverride = false
+        expectsPhysicalRecord = false
+        disableAttempts.removeAll()
         nextPhysicalRestoreAt = .distantPast
         if let completion { shutdownCompletion = completion }
         kick()
     }
 
-    func disablePhysicalIfNeeded() { kick() }
+    func disablePhysicalIfNeeded() {
+        physicalOverride = false
+        disableAttempts.removeAll()
+        kick()
+    }
 
     /// 快捷键 / 菜单 / 关闭开关：立即恢复物理屏，虚拟屏保留
     func restorePhysicalNow(override: Bool = true) {
+        modeCheck = nil
         if override { physicalOverride = true }
+        expectsPhysicalRecord = false
         nextPhysicalRestoreAt = .distantPast
         kick()
     }
@@ -195,6 +224,7 @@ final class DisplayManager {
     private func enterWedged(_ err: CGError) {
         guard !wedged else { return }
         wedged = true
+        modeCheck = nil
         healthCheckDelay = 30
         healthCheckSuccesses = 0
         nextHealthCheckAt = now().addingTimeInterval(healthCheckDelay)
@@ -228,7 +258,9 @@ final class DisplayManager {
             }
             return runCG(settle: 1.5, after: { [weak self] error in
                 guard let self else { return }
-                if error != .success {
+                if error == .success {
+                    self.expectsPhysicalRecord = false
+                } else {
                     self.healthCheckSuccesses = 0
                     self.nextPhysicalRestoreAt = self.now().addingTimeInterval(self.healthCheckDelay)
                     self.healthCheckDelay = min(self.healthCheckDelay * 2, 300)
@@ -281,6 +313,7 @@ final class DisplayManager {
     }
 
     private func rejectCurrentDisplay() {
+        verifyingInitialMode = false
         failedCfg = current
         if let failed = vd { broken.append(failed) }
         vd = retiring.popLast()
@@ -297,6 +330,9 @@ final class DisplayManager {
         if physicalOff, desired == nil || recovering || physicalOverride || !shouldDisablePhysical() {
             return runCG(settle: 1.5) { PhysicalDisplays.restore(reason: "远程结束或手动恢复") }
         }
+        if let check = modeCheck, let id = activeDisplayID, now() >= check.deadline {
+            return abandonModeCheck(id)
+        }
 
         // 查询失败不能当作“全部离线”，否则可能重用系统仍占用的序列号。
         guard let onlineIDs = onlineDisplayIDs() else {
@@ -305,6 +341,13 @@ final class DisplayManager {
         }
         let online = Set(onlineIDs)
         identities?.reconcile(onlineDisplayIDs: online)
+        let exclusive = activeDisplayID.map { onlineIDs == [$0] && PhysicalDisplays.canPresent($0) } ?? false
+        if lastObservedExclusive != exclusive {
+            lastObservedExclusive = exclusive
+            onChange?()
+            // 通知可能取消重连并更新目标，重新进入执行器前检查并发事务。
+            guard !busy, !shutdownFinished else { return }
+        }
 
         // 1. 配置失败的屏：稳定后释放
         if !broken.isEmpty {
@@ -369,11 +412,26 @@ final class DisplayManager {
         }
 
         // 先完成已经开始的切换，避免连续配置变更累积第三块虚拟屏。
-        if !mainSet, let id = vd?.displayID {
+        if !mainSet, let id = vd?.displayID, let createdConfig = current {
             guard online.contains(id) else {
                 waitOnlineTries += 1
                 if waitOnlineTries > 20 {
                     Log.info("⚠️ 虚拟屏 5 秒内未上线，保留旧屏并回收新屏")
+                    rejectCurrentDisplay()
+                }
+                busy = true
+                return finish(settle: 0.25)
+            }
+            if verifyingInitialMode {
+                if CGMainDisplayID() == id, VirtualDesktopMode.matches(id, createdConfig) {
+                    verifyingInitialMode = false
+                    mainSet = true
+                    Log.info("已核实虚拟主屏 #\(id) · \(createdConfig.sizeLabel)")
+                    return step()
+                }
+                waitOnlineTries += 1
+                if waitOnlineTries >= 8 {
+                    Log.info("⚠️ 未能核实虚拟主屏或目标分辨率，保留原屏")
                     rejectCurrentDisplay()
                 }
                 busy = true
@@ -386,19 +444,23 @@ final class DisplayManager {
             writeMarker()
             return runCG(settle: 0.5, after: { [weak self] error in
                 guard let self, !self.wedged else { return }
-                if error == .success { self.mainSet = true }
+                if error == .success { self.verifyingInitialMode = true; self.waitOnlineTries = 0 }
                 else { self.rejectCurrentDisplay() }
             }) {
                 let err = applyDisplayConfig { cfg in
+                    let modeError = VirtualDesktopMode.selectIfNeeded(cfg, display: id, desired: createdConfig)
+                    guard modeError == .success else { return modeError }
                     let t = CGDisplayBounds(id).origin
                     for d in onlineIDs {
+                        // 移动已有的物理镜像从屏会解除用户的镜像。
+                        if d != id && !PhysicalDisplays.canPresent(d) { continue }
                         let o = CGDisplayBounds(d).origin
                         let error = CGConfigureDisplayOrigin(cfg, d, Int32(o.x - t.x), Int32(o.y - t.y))
                         if error != .success { return error }
                     }
                     return .success
                 }
-                Log.info(err == .success ? "✅ 虚拟屏已设为主屏" : "⚠️ 设主屏失败 CGError=\(err.rawValue)")
+                Log.info(err == .success ? "已提交虚拟屏模式和主屏布局，等待读回" : "⚠️ 设置虚拟屏模式或主屏失败 CGError=\(err.rawValue)")
                 return err
             }
         }
@@ -406,9 +468,12 @@ final class DisplayManager {
         if !retiring.isEmpty {
             guard readyToRelease(retiring, online: online) else { busy = true; return finish(settle: 0.5) }
             busy = true
+            if Self.same(current, want) {
+                modeCheck = TopologyModeCheck(expectedOffline: Set(retiring.map(\.displayID)), deadline: now().addingTimeInterval(8))
+            }
             release(&retiring)
             retiringConfig = nil
-            return finish(settle: 1.5)
+            return finish(settle: modeCheck == nil ? 1.5 : 0.125)
         }
 
         // 目标变化时先预留空闲身份；失败和槽位不足都保留现有屏幕。
@@ -437,25 +502,109 @@ final class DisplayManager {
             return finish(settle: 1.0)
         }
 
+        if expectsPhysicalRecord, !physicalOff {
+            // 看门狗已完成恢复。直到下次连接或用户重新开启开关，都保留这次恢复。
+            physicalOverride = true
+            expectsPhysicalRecord = false
+            modeCheck = nil
+            onChange?()
+        }
         let wantOff = shouldDisablePhysical() && !physicalOverride
-        if wantOff, !physicalOff, let id = vd?.displayID {
-            let physical = onlineIDs.filter { !DisplayManager.isVirtual($0) }
-            if !physical.isEmpty {
-                return runCG(settle: 1.5) {
-                    let err = PhysicalDisplays.disable(physical)
-                    Log.info(err == .success ? "✅ 已关闭物理屏 \(physical)，只保留虚拟屏 #\(id)" : "⚠️ 关闭物理屏失败 CGError=\(err.rawValue)")
-                    return err
+        if wantOff, mainSet, Self.same(current, want), let id = activeDisplayID {
+            // 独占会话持续核对在线列表（含镜像从屏）；等待不占用执行器，断开可立即收尾。
+            scheduleRetry(at: now().addingTimeInterval(4))
+            if canDisableForConnection(), online.contains(id), PhysicalDisplays.canPresent(id) {
+                // 先前提交关断的屏可能在第一次读回前就重新上线；仍按原预算补关。
+                // 等旧虚拟屏离线期间，不启动新的物理屏关断。
+                let candidates = onlineIDs.filter { modeCheck?.expectedOffline.contains($0) ?? true }
+                let physical = physicalDisplaysToDisable(candidates, at: now())
+                if !physical.isEmpty {
+                    let extending = expectsPhysicalRecord
+                    // 保留用户主动选择的模式；只保护本次事务开始时已经匹配的配置。
+                    let matchedBeforeDisable = VirtualDesktopMode.matches(id, want)
+                    return runCG(settle: 0.25, after: { [weak self] error in
+                        if let self, self.desired != nil, !self.physicalOverride, self.shouldDisablePhysical(),
+                           error == .success || self.physicalOff {
+                            self.expectsPhysicalRecord = true
+                            if error == .success, matchedBeforeDisable, self.modeCheck == nil, Self.same(self.desired, want) {
+                                self.modeCheck = TopologyModeCheck(expectedOffline: Set(physical), deadline: self.now().addingTimeInterval(8))
+                            }
+                        }
+                    }) {
+                        let err = PhysicalDisplays.disable(physical, keeping: id, extendingRecord: extending)
+                        Log.info(err == .success ? "已提交关闭物理屏 \(physical)，等待核实虚拟屏 #\(id) 独占" : "⚠️ 关闭物理屏失败 CGError=\(err.rawValue)")
+                        return err
+                    }
                 }
             }
+        }
+        if modeCheck != nil, let id = activeDisplayID, Self.same(current, want) {
+            return verifyModeAfterTopologyChange(id, desired: want, online: online)
         }
         if !wantOff, physicalOff {
             return runCG(settle: 1.5) { PhysicalDisplays.restore(reason: "手动恢复") }
         }
         // 完整切屏流程收敛后，才把本次连续故障计数清零。
-        if mainSet, DisplayManager.same(current, want) { automaticRecoveryAttempts = 0 }
+        if let id = activeDisplayID, mainSet, DisplayManager.same(current, want), !wantOff || onlineIDs == [id] {
+            automaticRecoveryAttempts = 0
+        }
     }
 
     // MARK: - 单步操作
+
+    private func verifyModeAfterTopologyChange(_ id: CGDirectDisplayID, desired: DeviceConfig, online: Set<CGDirectDisplayID>) {
+        guard var check = modeCheck else { return }
+        if check.expectedOffline.isDisjoint(with: online), online.contains(id), CGMainDisplayID() == id, PhysicalDisplays.canPresent(id) {
+            if VirtualDesktopMode.matches(id, desired) {
+                let since = check.matchedSince ?? now()
+                if now().timeIntervalSince(since) >= 0.75 {
+                    modeCheck = nil
+                    Log.info("已核实拓扑变化后的虚拟主屏 #\(id) · \(desired.sizeLabel)")
+                    return step()
+                }
+                check.matchedSince = since
+            } else {
+                check.matchedSince = nil
+                if !check.attemptedCorrection {
+                    check.attemptedCorrection = true
+                    modeCheck = check
+                    Log.info("拓扑变化后虚拟屏 #\(id) 模式回落，重新选择 \(desired.sizeLabel)")
+                    return runCG(settle: 0.25, after: { [weak self] error in
+                        guard let self, error != .success, self.modeCheck != nil else { return }
+                        self.abandonModeCheck(id)
+                    }) {
+                        guard CGMainDisplayID() == id, PhysicalDisplays.canPresent(id) else { return .failure }
+                        return applyDisplayConfig { VirtualDesktopMode.selectIfNeeded($0, display: id, desired: desired) }
+                    }
+                }
+            }
+        } else {
+            check.matchedSince = nil
+        }
+        modeCheck = check
+        busy = true
+        finish(settle: 0.125)
+    }
+
+    private func abandonModeCheck(_ id: CGDirectDisplayID) {
+        modeCheck = nil
+        physicalOverride = true
+        expectsPhysicalRecord = false
+        Log.info("⚠️ 拓扑变化后未能核实虚拟屏 #\(id) 的目标模式，保留虚拟屏并恢复物理屏")
+        kick()
+    }
+
+    private func physicalDisplaysToDisable(_ online: [CGDirectDisplayID], at time: Date) -> [CGDirectDisplayID] {
+        var result: [CGDirectDisplayID] = []
+        for id in online where !Self.isVirtual(id) {
+            let recent = (disableAttempts[id] ?? []).filter { time.timeIntervalSince($0) < 120 }
+            // 每屏两分钟最多三次，持续重上线的设备不会触发密集的显示事务。
+            guard recent.count < 3, time.timeIntervalSince(recent.last ?? .distantPast) >= 4 else { continue }
+            disableAttempts[id] = recent + [time]
+            result.append(id)
+        }
+        return result
+    }
 
     private func createDisplay(_ cfg: DeviceConfig, serial: UInt32) -> Bool {
         let w = cfg.width, h = cfg.height
@@ -463,7 +612,8 @@ final class DisplayManager {
         desc.name = "UUyc companion"  // 身份和名称都复用，不随连接设备变化
         desc.maxPixelsWide = UInt32(w)
         desc.maxPixelsHigh = UInt32(h)
-        desc.sizeInMillimeters = CGSize(width: Double(w) / 220 * 25.4, height: Double(h) / 220 * 25.4)
+        let pixelsPerInch: Double = cfg.hiDPI ? 220 : 110
+        desc.sizeInMillimeters = CGSize(width: Double(w) / pixelsPerInch * 25.4, height: Double(h) / pixelsPerInch * 25.4)
         desc.vendorID = DisplayManager.vendorID
         desc.productID = VirtualDisplayIdentityPool.productID
         desc.serialNum = serial
@@ -478,8 +628,7 @@ final class DisplayManager {
         bornAt[display.displayID] = now()
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = cfg.hiDPI
-        let mw = cfg.hiDPI ? w / 2 : w, mh = cfg.hiDPI ? h / 2 : h
-        guard let mode = CGVirtualDisplayMode(width: UInt(mw), height: UInt(mh), refreshRate: 60) else {
+        guard let mode = CGVirtualDisplayMode(width: UInt(cfg.desktopWidth), height: UInt(cfg.desktopHeight), refreshRate: 60) else {
             broken.append(display)
             return false
         }
@@ -493,6 +642,7 @@ final class DisplayManager {
         vd = display
         current = cfg
         mainSet = false
+        verifyingInitialMode = false
         waitOnlineTries = 0
         Log.info("✅ 已创建虚拟屏 #\(display.displayID) serial=\(serial) \(cfg.name) \(cfg.sizeLabel)")
         return true
@@ -514,9 +664,11 @@ final class DisplayManager {
     /// 空事务可能直接返回成功，必须提交当前原点才能检查实际的显示配置服务。
     /// 不创建屏幕、不切换模式；仅在保护状态下从 cgQueue 调用。
     private static func checkConfigurationResponse() -> CGError {
-        guard let online = checkedOnlineDisplays(), !online.isEmpty else { return .failure }
+        guard let online = checkedOnlineDisplays() else { return .failure }
+        let drawable = online.filter(PhysicalDisplays.canPresent)
+        guard !drawable.isEmpty else { return .failure }
         return applyDisplayConfig { cfg in
-            for id in online {
+            for id in drawable {
                 let origin = CGDisplayBounds(id).origin
                 let error = CGConfigureDisplayOrigin(cfg, id, Int32(origin.x), Int32(origin.y))
                 if error != .success { return error }
@@ -528,7 +680,7 @@ final class DisplayManager {
     private static func restoreOrigins(_ origins: [CGDirectDisplayID: CGPoint]) -> CGError {
         guard let onlineIDs = checkedOnlineDisplays() else { return .failure }
         let online = Set(onlineIDs)
-        let targets = origins.filter { online.contains($0.key) && CGDisplayBounds($0.key).origin != $0.value }
+        let targets = origins.filter { online.contains($0.key) && PhysicalDisplays.canPresent($0.key) && CGDisplayBounds($0.key).origin != $0.value }
         guard !targets.isEmpty else { return .success }
         let err = applyDisplayConfig { cfg in
             for (id, o) in targets {

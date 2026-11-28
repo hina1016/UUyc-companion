@@ -13,6 +13,7 @@ func CGGetOnlineDisplayList(_ max: UInt32, _ ids: UnsafeMutablePointer<CGDirectD
 func CGDisplayVendorNumber(_ id: CGDirectDisplayID) -> UInt32 { DisplaySimulation.descriptors[id]?.vendorID ?? 0 }
 func CGDisplayModelNumber(_ id: CGDirectDisplayID) -> UInt32 { DisplaySimulation.descriptors[id]?.productID ?? 0 }
 func CGDisplaySerialNumber(_ id: CGDirectDisplayID) -> UInt32 { DisplaySimulation.descriptors[id]?.serialNum ?? 0 }
+func CGMainDisplayID() -> CGDirectDisplayID { ConfigurationSimulation.mainDisplay }
 func CGDisplayBounds(_ id: CGDirectDisplayID) -> CGRect {
     CGRect(origin: ConfigurationSimulation.origins[id] ?? CGPoint(x: id == 1 ? 0 : 1200, y: 0),
            size: CGSize(width: 1200, height: 800))
@@ -23,6 +24,8 @@ func CGDisplayBounds(_ id: CGDirectDisplayID) -> CGRect {
     return .success
 }
 enum ConfigurationSimulation {
+    static var mainDisplay: CGDirectDisplayID = 1
+    static var requestedMain: CGDirectDisplayID?
     static var failNext = false
     static var queryFails = false
     static var configureError = CGError.success
@@ -34,6 +37,7 @@ enum ConfigurationSimulation {
 }
 func applyDisplayConfig(_ work: (CGDisplayConfigRef?) -> CGError) -> CGError {
     ConfigurationSimulation.staged = [:]
+    ConfigurationSimulation.requestedMain = nil
     let configure = work(nil)
     let changesLayout = ConfigurationSimulation.staged.contains { CGDisplayBounds($0.key).origin != $0.value }
     let response = changesLayout ? (ConfigurationSimulation.layoutChangeResponse ?? ConfigurationSimulation.response) : ConfigurationSimulation.response
@@ -41,21 +45,64 @@ func applyDisplayConfig(_ work: (CGDisplayConfigRef?) -> CGError) -> CGError {
     ConfigurationSimulation.failNext = false
     if error == .success {
         ConfigurationSimulation.origins.merge(ConfigurationSimulation.staged) { _, new in new }
+        if let main = ConfigurationSimulation.requestedMain, ConfigurationSimulation.staged[main] == .zero {
+            ConfigurationSimulation.mainDisplay = main
+        }
     }
     ConfigurationSimulation.transactions.append((DisplaySimulation.time, ConfigurationSimulation.staged, error))
     return error
 }
 enum Log { static func info(_ message: String) {} }
+enum VirtualDesktopMode {
+    static var applied = true
+    static var refuseNextSelection = false
+    static var fallbackWhenOffline: CGDirectDisplayID?
+    static var correctionCount = 0
+    static var acceptsCorrection = false
+    static func matches(_ id: CGDirectDisplayID, _ cfg: DeviceConfig) -> Bool {
+        if let previous = fallbackWhenOffline, !DisplaySimulation.online.contains(previous) {
+            fallbackWhenOffline = nil
+            applied = false
+        }
+        return applied
+    }
+    static func selectIfNeeded(_ transaction: CGDisplayConfigRef?, display id: CGDirectDisplayID, desired: DeviceConfig) -> CGError {
+        if refuseNextSelection { refuseNextSelection = false; return .failure }
+        ConfigurationSimulation.requestedMain = id
+        if !matches(id, desired), acceptsCorrection {
+            applied = true
+            correctionCount += 1
+        }
+        return .success
+    }
+}
 enum PhysicalDisplays {
     static var pending: [CGDirectDisplayID]?
     static var restoreFails = false
     static var restoreError = CGError.success
     static var restoreAttempts: [TimeInterval] = []
-    static func disable(_ ids: [CGDirectDisplayID]) -> CGError { pending = ids; return .success }
+    static var disableAttempts: [[CGDirectDisplayID]] = []
+    static var nextDisableError: CGError = .success
+    static var disableDelay: TimeInterval = 0
+    static var unavailableTarget: CGDirectDisplayID?
+    static func canPresent(_ id: CGDirectDisplayID) -> Bool { id != unavailableTarget && DisplaySimulation.online.contains(id) }
+    static func disable(_ ids: [CGDirectDisplayID], keeping display: CGDirectDisplayID, extendingRecord: Bool) -> CGError {
+        precondition(canPresent(display) && (!extendingRecord || pending != nil))
+        disableAttempts.append(ids)
+        pending = Array(Set((pending ?? []) + ids)).sorted()
+        if nextDisableError != .success {
+            defer { nextDisableError = .success }
+            return nextDisableError
+        }
+        for id in ids { DisplaySimulation.pending[id] = DisplaySimulation.time + disableDelay }
+        DisplaySimulation.advance(to: DisplaySimulation.time)
+        return .success
+    }
     static func restore(reason: String) -> CGError {
         restoreAttempts.append(DisplaySimulation.time)
         if restoreFails { return .failure }
         if restoreError != .success { return restoreError }
+        DisplaySimulation.online.formUnion(pending ?? [])
         pending = nil
         return .success
     }
@@ -86,17 +133,17 @@ private final class Driver {
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         }
     }
-    func until(_ predicate: () -> Bool) {
+    func until(line: UInt = #line, _ predicate: () -> Bool) {
         let deadline = Date().addingTimeInterval(10)
         for _ in 0..<10000 {
             if predicate() { return }
-            precondition(Date() < deadline, "Display lifecycle did not converge")
+            precondition(Date() < deadline, "Display lifecycle did not converge at test line \(line)")
             tick()
         }
         preconditionFailure("Display lifecycle exceeded step limit")
     }
-    func settle() {
-        until { manager.isSettled }
+    func settle(line: UInt = #line) {
+        until(line: line) { manager.isSettled }
     }
     func disconnect() {
         var done = false
@@ -115,6 +162,115 @@ private final class Driver {
         let a = DeviceConfig(name: "iPad", kind: .tablet, width: 2360, height: 1640)
         let b = DeviceConfig(name: "phone", kind: .phone, width: 2400, height: 1080)
         let c = DeviceConfig(name: "changed", kind: .tablet, width: 3024, height: 1964, hiDPI: false)
+        // 模式事务可提交但系统仍保持小桌面，或无法选模，均不得关闭原屏。
+        driver.manager.shouldDisablePhysical = { true }
+        VirtualDesktopMode.applied = false
+        driver.manager.create(a)
+        driver.settle()
+        precondition(!driver.manager.isActive && DisplaySimulation.online == [1] && PhysicalDisplays.pending == nil)
+        driver.disconnect()
+        VirtualDesktopMode.applied = true
+        VirtualDesktopMode.refuseNextSelection = true
+        driver.manager.create(a)
+        driver.settle()
+        precondition(!driver.manager.isActive && PhysicalDisplays.pending == nil)
+        driver.disconnect()
+        // 首次关闭内置屏后，外屏才在 WindowServer 完成重配置后上线。
+        driver.manager.shouldDisablePhysical = { true }
+        driver.manager.create(a)
+        driver.settle()
+        precondition(PhysicalDisplays.pending == [1])
+        DisplaySimulation.online.insert(3)
+        precondition(!driver.manager.onlyVirtualDisplaysOnline)
+        driver.until { PhysicalDisplays.pending == [1, 3] && driver.manager.isSettled }
+        precondition(PhysicalDisplays.pending == [1, 3] && !DisplaySimulation.online.contains(3), "Missed late external display")
+        // 已在恢复记录里的屏也可能重新上线；目标是镜像从屏时必须留下物理屏。
+        let virtual = driver.manager.activeDisplayID!
+        PhysicalDisplays.unavailableTarget = virtual
+        DisplaySimulation.online.insert(3)
+        driver.tick()
+        precondition(DisplaySimulation.online.contains(3))
+        PhysicalDisplays.unavailableTarget = nil
+        driver.until { !DisplaySimulation.online.contains(3) && driver.manager.isSettled }
+        DisplaySimulation.online.insert(3)
+        driver.until { !DisplaySimulation.online.contains(3) && driver.manager.isSettled }
+        DisplaySimulation.online.insert(3)
+        for _ in 0..<5 { driver.tick() }
+        precondition(DisplaySimulation.online.contains(3) && PhysicalDisplays.disableAttempts.filter { $0 == [3] }.count == 3)
+        driver.manager.remove()
+        driver.settle()
+        precondition(DisplaySimulation.online.isSuperset(of: [1, 3]) && PhysicalDisplays.pending == nil)
+        DisplaySimulation.online.remove(3)
+        // 看门狗清账后不争抢恢复。重新打开开关后可再次独占；手动恢复持续到断开。
+        driver.manager.create(a)
+        driver.settle()
+        precondition(PhysicalDisplays.restore(reason: "守护恢复") == .success)
+        driver.tick()
+        precondition(DisplaySimulation.online.contains(1) && PhysicalDisplays.pending == nil)
+        driver.manager.disablePhysicalIfNeeded()
+        driver.settle()
+        precondition(driver.manager.onlyVirtualDisplaysOnline)
+        driver.manager.restorePhysicalNow()
+        driver.settle()
+        driver.tick()
+        precondition(DisplaySimulation.online.contains(1) && PhysicalDisplays.pending == nil)
+        driver.manager.shouldDisablePhysical = { false }
+        driver.disconnect()
+        // 主程序因 1014 自行恢复不能算作看门狗恢复；服务恢复后本连接仍应独占。
+        driver.manager.shouldDisablePhysical = { true }
+        driver.manager.create(a)
+        driver.settle()
+        DisplaySimulation.online.insert(3)
+        PhysicalDisplays.nextDisableError = CGError(rawValue: 1014)!
+        driver.until { driver.manager.wedged && PhysicalDisplays.pending == nil }
+        driver.until { !driver.manager.wedged && driver.manager.onlyVirtualDisplaysOnline && driver.manager.isSettled }
+        precondition(PhysicalDisplays.pending == [1, 3])
+        driver.manager.remove()
+        driver.settle()
+        DisplaySimulation.online.remove(3)
+        driver.manager.shouldDisablePhysical = { false }
+        precondition(!DeviceConfig.make(name: "New", kind: .tablet).hiDPI, "New desktops should open at the requested size")
+        let legacy = try JSONDecoder().decode(DeviceConfig.self, from: Data(#"{"name":"Test","kind":"tablet","width":3008,"height":1692,"hiDPI":true}"#.utf8))
+        precondition(legacy.hiDPI && legacy.desktopWidth == 1504 && legacy.desktopHeight == 846)
+        precondition(a.desktopWidth == a.width && a.desktopHeight == a.height)
+        // 旧对象释放后三秒才真正离线，此时 WindowServer 把已核实的新屏改回小桌面。
+        driver.manager.create(a)
+        driver.settle()
+        DisplaySimulation.removalDelay = 3
+        VirtualDesktopMode.fallbackWhenOffline = driver.manager.activeDisplayID!
+        VirtualDesktopMode.acceptsCorrection = true
+        driver.manager.create(c)
+        driver.settle()
+        precondition(driver.manager.modeMatchesConfiguration && VirtualDesktopMode.correctionCount == 1,
+                     "Retiring display went offline after initial mode verification; target resolution was not restored")
+        // 切换收尾后用户自行切模，不再纠正。
+        VirtualDesktopMode.applied = false
+        driver.manager.create(c)
+        driver.settle()
+        precondition(!driver.manager.modeMatchesConfiguration && VirtualDesktopMode.correctionCount == 1)
+        VirtualDesktopMode.applied = true
+        VirtualDesktopMode.acceptsCorrection = false
+        DisplaySimulation.removalDelay = 0
+        driver.disconnect()
+        // 物理屏关断也会触发模式重放。纠正失败时，留下可用的虚拟屏，先恢复物理屏。
+        driver.manager.shouldDisablePhysical = { true }
+        PhysicalDisplays.disableDelay = 3
+        VirtualDesktopMode.fallbackWhenOffline = 1
+        driver.manager.create(c)
+        driver.settle()
+        precondition(driver.manager.isActive && DisplaySimulation.online.contains(1) && PhysicalDisplays.pending == nil)
+        precondition(!driver.manager.modeMatchesConfiguration)
+        driver.disconnect()
+        PhysicalDisplays.disableDelay = 0
+        VirtualDesktopMode.applied = true
+        // 已关闭实体屏但在线枚举失效，仍须在有限时间内恢复实体屏。
+        driver.manager.create(c)
+        driver.until { PhysicalDisplays.pending == [1] }
+        driver.queryFails = true
+        driver.until { PhysicalDisplays.pending == nil && DisplaySimulation.online.contains(1) }
+        driver.queryFails = false
+        driver.disconnect()
+        driver.manager.shouldDisablePhysical = { false }
         driver.manager.create(a)
         driver.settle()
         precondition(driver.manager.current == a && DisplaySimulation.live.count == 1)

@@ -49,6 +49,7 @@ final class UUMonitor {
 }
 final class DisplayManager {
     var onChange: (() -> Void)?
+    var canDisableForConnection: () -> Bool = { true }
     var shouldDisablePhysical: () -> Bool = { false }
     var current: DeviceConfig?
     var activeDisplayID: UInt32?
@@ -59,6 +60,7 @@ final class DisplayManager {
     var creations = 0
     var removals = 0
     var isActive: Bool { current != nil }
+    var modeMatchesConfiguration: Bool { isActive }
     var canRetainForReconnect: Bool { isActive && isSettled && !wedged }
     var onlyVirtualDisplaysOnline: Bool { isActive && physicalOff }
     func recoverIfNeeded() {}

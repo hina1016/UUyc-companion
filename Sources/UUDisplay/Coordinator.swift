@@ -49,7 +49,7 @@ final class Coordinator {
 
     var audioRecoveryStatus: AudioRecoveryStatus {
         AudioRecoveryStatus(available: connected && !store.config.paused && physicalDisableAllowed
-                            && display.physicalOff && display.canRetainForReconnect && !audioReconnect.isArmed,
+                            && display.physicalOff && display.onlyVirtualDisplaysOnline && display.canRetainForReconnect && !audioReconnect.isArmed,
                             remainingSeconds: audioReconnect.remainingSeconds,
                             waitingForReconnect: audioReconnect.waitingForReconnect,
                             confirmingReconnect: audioReconnect.waitingForReconnect && connected,
@@ -109,6 +109,7 @@ final class Coordinator {
             }
             self.notifyChange()
         }
+        display.canDisableForConnection = { [weak self] in self?.connected == true }
         display.shouldDisablePhysical = { [weak self] in self?.physicalDisableAllowed ?? false }
         display.recoverIfNeeded()
         monitor.onConnect = { [weak self] in self?.handleConnect() }
@@ -133,7 +134,8 @@ final class Coordinator {
         guard connected else { return "等待其它设备连接中" }
         let who = controllerName ?? "未知设备"
         if let c = display.current, display.isActive {
-            return "\(who) 已连接 · 虚拟屏已匹配 \(c.sizeLabel)\(display.physicalOff ? " · 物理屏幕已软关闭" : "")"
+            let status = display.modeMatchesConfiguration ? "虚拟屏已匹配" : "虚拟屏目标"
+            return "\(who) 已连接 · \(status) \(c.sizeLabel)\(display.onlyVirtualDisplaysOnline ? " · 仅虚拟屏在线" : "")"
         }
         return "\(who) 已连接 · 虚拟屏没有调整"
     }
@@ -162,7 +164,7 @@ final class Coordinator {
         audioRecoveryError = nil
         namePoll?.invalidate()
         namePoll = nil
-        if !store.config.paused, physicalDisableAllowed, display.physicalOff, display.canRetainForReconnect,
+        if !store.config.paused, physicalDisableAllowed, display.physicalOff, display.onlyVirtualDisplaysOnline, display.canRetainForReconnect,
            audioReconnect.holdOnDisconnect(displayID: display.activeDisplayID) {
             Log.info("声音恢复：远程已断开，暂时保留同一虚拟屏等待重连")
         } else {
@@ -219,7 +221,7 @@ final class Coordinator {
             Log.info("「\(name)」不在设备列表里，不调整")
         }
         if audioReconnect.isArmed {
-            if let cfg, cfg.kind != .computer, cfg.hasSize, display.matches(cfg), display.canRetainForReconnect, display.physicalOff,
+            if let cfg, cfg.kind != .computer, cfg.hasSize, display.matches(cfg), display.canRetainForReconnect, display.physicalOff, display.onlyVirtualDisplaysOnline,
                audioReconnect.lease?.displayID == display.activeDisplayID, audioReconnect.remainingSeconds > 0 {
                 if audioReconnect.completeReconnect(displayID: display.activeDisplayID) {
                     audioRecoveryNotice = "第 3 步：已重新连接，请播放一段音频，确认远程声音是否恢复。"

@@ -27,7 +27,7 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     /// 横屏原生像素，由用户自己填写；0 表示还没填
     var width: Int
     var height: Int
-    var hiDPI: Bool = true
+    var hiDPI: Bool = false
     /// 从 UU「全部设备」导入时记下的分组与系统类型（用于按 UU 的样子分组、显示图标）
     var uuComputer: Bool?
     var platform: String?
@@ -38,7 +38,11 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     var hasSize: Bool { DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height) }
     static let validSize = 320...16384
 
-    var sizeLabel: String { "\(width)×\(height)\(hiDPI ? " 高清" : "")" }
+    var desktopWidth: Int { hiDPI ? width / 2 : width }
+    var desktopHeight: Int { hiDPI ? height / 2 : height }
+    var sizeLabel: String {
+        hiDPI ? "\(width)×\(height) 像素 · 桌面 \(desktopWidth)×\(desktopHeight)（2×）" : "\(width)×\(height) 原尺寸桌面"
+    }
 
     static func make(name: String, kind: DeviceKind) -> DeviceConfig {
         DeviceConfig(name: name, kind: kind, width: 0, height: 0)

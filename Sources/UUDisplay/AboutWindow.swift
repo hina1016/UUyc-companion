@@ -24,7 +24,7 @@ private struct OpenSource: Identifiable {
 }
 
 private enum AboutInfo {
-    static let repository = "https://github.com/r0n9/UUyc-companion"
+    static let repository = "https://github.com/hina1016/UUyc-companion"
     static let maintainer: [ExternalLink] = [
         ExternalLink(title: "GitHub 主页", url: "https://github.com/r0n9",
                      icon: .symbol("person.crop.circle")),
@@ -79,7 +79,7 @@ private struct LinkIconView: View {
 private struct AboutView: View {
     @ObservedObject var model: AboutModel
     private let version = Bundle.main.infoDictionary?["UUDisplayReleaseVersion"] as? String
-        ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版（r0n9）"
+        ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -92,10 +92,10 @@ private struct AboutView: View {
                 Spacer()
                 Button("项目仓库") { AboutInfo.open(AboutInfo.repository) }
             }
-            Text("由 r0n9 基于 AoyamaShou 的原项目维护，自动匹配远程设备分辨率，改善 Mac 版 UU远程 的显示体验。")
+            Text("基于 r0n9 维护版与 AoyamaShou 的原项目，自动匹配远程设备分辨率，改善 Mac 版 UU远程 的显示体验。")
                 .fixedSize(horizontal: false, vertical: true)
 
-            section("当前维护者") {
+            section("上游维护者") {
                 HStack(spacing: 8) {
                     Text("r0n9").font(.body.bold())
                     ForEach(AboutInfo.maintainer) { link in

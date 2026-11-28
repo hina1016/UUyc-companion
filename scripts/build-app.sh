@@ -8,9 +8,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.1.4}"
-# 对外发布标识包含 fork 维护者；macOS 标准版本字段使用纯数字。
-RELEASE_VERSION="${RELEASE_VERSION:-${VERSION}-r0n9}"
+VERSION="${VERSION:-1.1.6}"
+# macOS 标准版本字段使用纯数字，标签可另带发布标识。
+RELEASE_VERSION="${RELEASE_VERSION:-${VERSION}}"
 if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ||
       ! "$RELEASE_VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' ||
       "${RELEASE_VERSION%%[-+]*}" != "$VERSION" ]]; then

@@ -8,7 +8,7 @@
 
 画面铺满、没有黑边、文字清晰；断开后一切恢复原样。可选自动关闭其他屏幕，告别远程时Dock栏和窗口跑不见。
 
-[![维护版本](https://img.shields.io/badge/r0n9-1.1.4--r0n9-blue)](https://github.com/r0n9/UUyc-companion/releases)
+[![维护版本](https://img.shields.io/badge/release-1.1.6-blue)](https://github.com/hina1016/UUyc-companion/releases)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-%E6%94%AF%E6%8C%81-success)
 [![许可证 MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-green)](LICENSE)
@@ -19,7 +19,7 @@
 
 ---
 
-本仓库由 **r0n9** 基于 [AoyamaShou 的 UUyc companion](https://github.com/aoyamashou/UUyc-companion) 分叉维护，当前发布标识为 **1.1.4-r0n9**。此版本移除了私有构建依赖，修复反复连接或调整分辨率时的虚拟屏身份累积，并提供 DMG 打包与 ColorSync 维护工具。原作者与开源组件的致谢保留在“关于”窗口及许可证中。
+本仓库基于 [r0n9 的维护版](https://github.com/r0n9/UUyc-companion) 和 [AoyamaShou 的原项目](https://github.com/aoyamashou/UUyc-companion)。**1.1.6** 默认按填写的宽高创建原尺寸桌面，并修复了独占期间外接屏重新上线后仍显示远程画面的问题。原作者与开源组件的致谢保留在“关于”窗口及许可证中。
 
 ## 为什么需要它
 
@@ -27,7 +27,7 @@
 
 UU远程 的 Mac 被控端没有 Windows 版那样的「超级屏」（虚拟屏幕）功能，所以有了这个小工具：
 
-- 平板或手机一连上，它就自动准备一块和你的设备**分辨率完全一致**的虚拟屏幕，远程画面刚好铺满、文字清晰（HiDPI）
+- 平板或手机一连上，它就自动准备一块和你的设备**分辨率完全一致**的虚拟屏幕，也可选择 2× HiDPI 放大文字
 - 可以选择在远程期间**只保留虚拟屏**（暂时关闭 Mac 自己的屏幕和外接显示器），Dock 栏和窗口不会跑到你看不见的地方
 - 远程结束后，屏幕、窗口位置、显示器排列**全部自动还原**
 
@@ -40,7 +40,7 @@ UU远程 的 Mac 被控端没有 Windows 版那样的「超级屏」（虚拟屏
 
 | 功能 | 说明 |
 | --- | --- |
-| 🖥️ 自动准备虚拟屏 | 认出远程的是哪台设备，几秒内准备好同分辨率的高清（HiDPI）虚拟屏 |
+| 🖥️ 自动准备虚拟屏 | 为控制设备创建指定像素尺寸的虚拟屏，可选 2× HiDPI |
 | 📱 每台设备单独设置 | 从 UU远程 导入已登录的设备，为平板和手机填写分辨率，改完自动保存 |
 | 💻 不打扰其他连接 | 电脑、没填分辨率或不在列表里的设备连上时，什么也不做，交给 UU远程 处理 |
 | 🌑 远程时只保留虚拟屏 | 可选。远程期间关闭除虚拟屏之外的所有屏幕，远程结束后自动恢复 |
@@ -72,7 +72,7 @@ UU远程 的 Mac 被控端没有 Windows 版那样的「超级屏」（虚拟屏
 
 ## 下载
 
-前往本仓库的 **[Releases 页面](https://github.com/r0n9/UUyc-companion/releases)**，选择带 `r0n9` 标识的 DMG，例如 `UUyc-companion-1.1.4-r0n9.dmg`。
+前往本仓库的 **[Releases 页面](https://github.com/hina1016/UUyc-companion/releases)**，下载 `UUyc-companion-1.1.6.dmg`。
 
 ## 安装
 
@@ -153,7 +153,7 @@ xattr -dr com.apple.quarantine "/Applications/UUyc companion.app"
 3. 在这台设备那一行填写两个数字，单位是**像素**：
    - 按**横屏**填写：**大的数字填前面，小的填后面**
    - 直接填查到的原始数字，**不要自己除以 2**
-4. 「**高清（HiDPI）**」保持勾选（推荐），文字更清晰
+4. 新导入设备默认选「**原尺寸桌面（1×）**」。例如填 `3008×1692`，桌面工作区就是 `3008×1692`。选「**放大桌面（2× HiDPI）**」时，工作区为 `1504×846`，仍用 `3008×1692` 像素绘制。升级保留已有设备的选择，希望首次连入就获得原尺寸桌面时，在对应设备上选 1×。
 5. 不用点保存：**改完自动保存**，立即生效（正在连接时也会马上换成新的分辨率）
 
 > 列表里没有的设备连上时，本软件不做任何调整，交给 UU远程 自己处理。
@@ -166,7 +166,7 @@ xattr -dr com.apple.quarantine "/Applications/UUyc companion.app"
 
 点菜单栏图标，菜单里有：
 
-- **状态**：例如「等待其它设备连接中」「iPad Air 已连接 · 虚拟屏已匹配 2360×1640 高清」
+- **状态**：例如「等待其它设备连接中」「iPad Air 已连接 · 虚拟屏已匹配 2360×1640 原尺寸桌面 · 仅虚拟屏在线」
 - **远程时只保留虚拟屏**：开关
 - **恢复远程声音…**：先查看操作指引，准备好后为重新连接保留当前屏幕 15 秒
 - **设置…**
@@ -285,7 +285,7 @@ python3 scripts/reconnect-audio.py --device <目标Mac的设备ID>
 需要 macOS 14 以上和 Xcode 命令行工具（Swift 6.2 或更新版本）：
 
 ```bash
-git clone https://github.com/r0n9/UUyc-companion.git
+git clone https://github.com/hina1016/UUyc-companion.git
 ```
 
 ```bash
@@ -302,7 +302,7 @@ cd UUyc-companion && SIGN_IDENTITY=- scripts/build-app.sh
 
 制作拖拽安装 DMG：运行 `SIGN_IDENTITY=- scripts/build-dmg.sh`，脚本会重新编译应用并生成 `dist/UUyc-companion-<版本号>.dmg`，包含应用、Applications 快捷入口和安装说明。
 
-对外版本号与 DMG 文件名使用 `1.1.4-r0n9`；macOS 标准 `CFBundleShortVersionString` 和 `CFBundleVersion` 使用 `1.1.4`，完整发布标识保存在 `UUDisplayReleaseVersion` 并显示于“关于”窗口。
+本地默认版本为 `1.1.6`。macOS 标准版本字段保存数字版本，完整发布标识保存在 `UUDisplayReleaseVersion` 并显示于“关于”窗口。
 
 ### 标签自动发布
 

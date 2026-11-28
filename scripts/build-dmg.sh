@@ -38,7 +38,7 @@ UUyc companion $VERSION（UU远程伴侣）
 首次安装或列表中没有旧条目时，可直接添加新版应用。
 已显示「已授权」时，无需重复操作。
 
-当前维护者：r0n9。基于 AoyamaShou 的 UUyc companion 原项目分叉维护。
+发布仓库：https://github.com/hina1016/UUyc-companion。基于 r0n9 维护版与 AoyamaShou 原项目。
 
 将「UUyc companion.app」拖到「Applications」文件夹，然后从应用程序中打开。
 首次启动时按引导授予辅助功能权限，并填写设备分辨率。
