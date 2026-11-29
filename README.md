@@ -8,7 +8,7 @@
 
 画面铺满、没有黑边、文字清晰；断开后一切恢复原样。可选自动关闭其他屏幕，告别远程时Dock栏和窗口跑不见。
 
-[![维护版本](https://img.shields.io/badge/release-1.1.6-blue)](https://github.com/hina1016/UUyc-companion/releases)
+[![维护版本](https://img.shields.io/badge/release-1.1.7-blue)](https://github.com/hina1016/UUyc-companion/releases)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-%E6%94%AF%E6%8C%81-success)
 [![许可证 MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-green)](LICENSE)
@@ -19,7 +19,7 @@
 
 ---
 
-本仓库基于 [r0n9 的维护版](https://github.com/r0n9/UUyc-companion) 和 [AoyamaShou 的原项目](https://github.com/aoyamashou/UUyc-companion)。**1.1.6** 默认按填写的宽高创建原尺寸桌面，并修复了独占期间外接屏重新上线后仍显示远程画面的问题。原作者与开源组件的致谢保留在“关于”窗口及许可证中。
+本仓库基于 [r0n9 的维护版](https://github.com/r0n9/UUyc-companion) 和 [AoyamaShou 的原项目](https://github.com/aoyamashou/UUyc-companion)。**1.1.7** 在检测到连接时先应用默认虚拟屏，识别出控制端后再按分组或单台设备设置调整。原作者与开源组件的致谢保留在“关于”窗口及许可证中。
 
 ## 为什么需要它
 
@@ -57,7 +57,7 @@ UU远程 的 Mac 被控端没有 Windows 版那样的「超级屏」（虚拟屏
 <img src="docs/images/settings-mac.png" width="80%" alt="设置被控端">
 <p><sub>设置被控端：开机启动、自动准备虚拟屏、远程时关闭除虚拟屏之外的所有屏幕</sub></p>
 <img src="docs/images/settings-devices.png" width="80%" alt="为已登录UU远程的设备指定虚拟屏分辨率">
-<p><sub>1.1.6 发布版的设备页。当前工作区的分组设置见下文「控制端的分组与分辨率」</sub></p>
+<p><sub>图为 1.1.6 的设备页。1.1.7 的设置见<a href="#控制端的分组与分辨率">控制端的分组与分辨率</a>。</sub></p>
 <img src="docs/images/settings-recover.png" width="80%" alt="恢复兜底">
 <p><sub>恢复兜底：快捷键与守护助手</sub></p>
 </div>
@@ -72,7 +72,7 @@ UU远程 的 Mac 被控端没有 Windows 版那样的「超级屏」（虚拟屏
 
 ## 下载
 
-前往本仓库的 **[Releases 页面](https://github.com/hina1016/UUyc-companion/releases)**，下载 `UUyc-companion-1.1.6.dmg`。
+前往本仓库的 **[Releases 页面](https://github.com/hina1016/UUyc-companion/releases)**，下载 `UUyc-companion-1.1.7.dmg`。
 
 ## 安装
 
@@ -288,7 +288,7 @@ cd UUyc-companion && SIGN_IDENTITY=- scripts/build-app.sh
 
 制作拖拽安装 DMG：运行 `SIGN_IDENTITY=- scripts/build-dmg.sh`，脚本会重新编译应用并生成 `dist/UUyc-companion-<版本号>.dmg`，包含应用、Applications 快捷入口和安装说明。
 
-本地默认版本为 `1.1.6`。macOS 标准版本字段保存数字版本，完整发布标识保存在 `UUDisplayReleaseVersion` 并显示于“关于”窗口。
+本地默认版本为 `1.1.7`。macOS 标准版本字段保存数字版本，完整发布标识保存在 `UUDisplayReleaseVersion` 并显示于“关于”窗口。
 
 ### 标签自动发布
 
