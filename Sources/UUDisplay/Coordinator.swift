@@ -5,8 +5,9 @@ import AppKit
 final class Coordinator {
     let monitor = UUMonitor()
     let display = DisplayManager()
-    private let store = ConfigStore.shared
+    private let store: ConfigStore
     private let audioReconnect: AudioReconnectWindow
+    private var reconnectControllerName: String?
     private var audioRecoveryError: String?
     private var audioRecoveryNotice: String?
     private let audioCapture: AudioCaptureMonitor
@@ -26,8 +27,9 @@ final class Coordinator {
 
     var connected: Bool { monitor.connected || simulatedName != nil }
 
-    init(audioReconnect: AudioReconnectWindow = AudioReconnectWindow(),
+    init(store: ConfigStore = .shared, audioReconnect: AudioReconnectWindow = AudioReconnectWindow(),
          audioCapture: AudioCaptureMonitor = AudioCaptureMonitor()) {
+        self.store = store
         self.audioReconnect = audioReconnect
         self.audioCapture = audioCapture
         audioReconnect.onExpire = { [weak self] wasDisconnected in
@@ -70,6 +72,7 @@ final class Coordinator {
         audioRecoveryNotice = nil
         audioRecoveryOutcome = nil
         if audioReconnect.begin(displayID: id) {
+            reconnectControllerName = controllerName
             Log.info("声音恢复：保留虚拟屏 #\(id) 15 秒，请在控制端断开并重新连接")
         } else {
             audioRecoveryError = "未能准备重连窗口，请稍后重试。"
@@ -211,17 +214,14 @@ final class Coordinator {
         controllerName = name
         Log.info("控制端：\(name)")
         let cfg: DeviceConfig?
-        if let known = store.device(named: name) {
-            cfg = known
-        } else if simulatedName != nil {
+        if simulatedName != nil && !store.config.devices.contains(where: { $0.name == name }) {
             // 调试模拟：未配置的名称用固定测试尺寸
             cfg = DeviceConfig(name: name, kind: .tablet, width: 2360, height: 1640)
         } else {
-            cfg = nil
-            Log.info("「\(name)」不在设备列表里，不调整")
+            cfg = store.config.resolvedDevice(named: name)
         }
         if audioReconnect.isArmed {
-            if let cfg, cfg.kind != .computer, cfg.hasSize, display.matches(cfg), display.canRetainForReconnect, display.physicalOff, display.onlyVirtualDisplaysOnline,
+            if let cfg, display.matches(cfg), display.canRetainForReconnect, display.physicalOff, display.onlyVirtualDisplaysOnline,
                audioReconnect.lease?.displayID == display.activeDisplayID, audioReconnect.remainingSeconds > 0 {
                 if audioReconnect.completeReconnect(displayID: display.activeDisplayID) {
                     audioRecoveryNotice = "第 3 步：已重新连接，请播放一段音频，确认远程声音是否恢复。"
@@ -237,9 +237,10 @@ final class Coordinator {
 
     private func apply(_ cfg: DeviceConfig?) {
         defer { notifyChange() }
-        guard let cfg, cfg.kind != .computer, cfg.hasSize else {
-            if display.isActive { display.remove() }
-            Log.info(cfg == nil ? "无可用配置，不切换" : "「\(cfg!.name)」不指定分辨率或还没填写，不切换")
+        guard let cfg else {
+            // 等待系统就绪时可能已有建屏目标，但尚未产生虚拟屏对象。
+            display.remove()
+            Log.info("无可用虚拟屏配置，不切换")
             return
         }
         if display.matches(cfg) { return }
@@ -261,7 +262,10 @@ final class Coordinator {
     }
 
     /// 配置变更后，若正在被控则按新配置重新应用
-    func configChanged() {
+    func configChanged(previous: AppConfig) {
+        let relevantName = controllerName ?? (audioReconnect.isArmed ? reconnectControllerName : nil)
+        if let name = relevantName,
+           previous.resolvedDevice(named: name)?.preset == store.config.resolvedDevice(named: name)?.preset { return }
         cancelAudioRecovery()
         if connected, !store.config.paused {
             if let name = controllerName { resolve(name) } else { handleConnect() }

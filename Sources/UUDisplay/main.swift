@@ -20,9 +20,8 @@ if CommandLine.arguments.contains("--dump-devices") {
     if !UUReader.hasMainWindow { UUReader.showMainWindow(); Thread.sleep(forTimeInterval: 1) }
     guard let devices = UUReader.readDevices() else { print("未读到 UU 主窗口"); exit(1) }
     for d in devices {
-        let cfg = DeviceConfig.make(name: d.name, kind: Presets.guessKind(name: d.name, isComputerGroup: d.isComputerGroup))
-        let size = cfg.kind == .computer ? "不切换" : "分辨率待填写"
-        print("\(d.isSelf ? "（本机，排除）" : "")\(d.name)\t→ \(cfg.kind.label)\t\(size)")
+        let group = d.isComputerGroup ? DeviceGroup.computer : .mobile
+        print("\(d.isSelf ? "（本机，排除）" : "")\(d.name)\t→ \(group.title)")
     }
     print("控制端：\(UUReader.readControllers() ?? [])")
     exit(0)
@@ -46,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBar = StatusBarController(coordinator: coordinator,
                                         openSettings: { [weak self] in self?.settings.show(pane: $0) })
         settings.openPermissions = { [weak self] in self?.permissions.show() }
-        settings.onConfigChanged = { [weak self] in self?.coordinator.configChanged() }
+        settings.onConfigChanged = { [weak self] previous in self?.coordinator.configChanged(previous: previous) }
         settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) }
         settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) }
         settings.restorePhysical = { [weak self] in self?.coordinator.restorePhysical() }
@@ -242,7 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         steps.append(("打开设置窗口", { self.settings.show() }, {
             heights["收起"] = h(); return h() > 200 ? nil : "窗口高度 \(h())" }))
-        steps.append(("展开「设置平板和手机」", { m().toggle(.controller) }, {
+        steps.append(("展开「控制端设置」", { m().toggle(.controller) }, {
             heights["设备"] = h(); return (m().expanded == .controller && h() > heights["收起"]! + 300) ? nil : "expanded=\(String(describing: m().expanded)) 高度=\(h())" }))
         steps.append(("再点一次收起", { m().toggle(.controller) }, {
             (m().expanded == nil && abs(h() - heights["收起"]!) < 2) ? nil : "高度=\(h())" }))
@@ -276,11 +275,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }))
         steps.append(("「关于 UU远程伴侣」按钮", { m().showAbout() }, {
             NSApp.windows.contains { $0.isVisible && $0 !== self.settings.currentWindow && $0.frame.width > 200 } ? nil : "没有出现关于面板" }))
-        steps.append(("设备列表修改后自动保存", {
-            guard let i = m().devices.rows.firstIndex(where: { $0.kind != .computer }) else { return }
-            m().devices.rows[i].hiDPI.toggle(); m().devices.rows[i].hiDPI.toggle()
-            RunLoop.main.run(until: Date().addingTimeInterval(1.2))
-        }, { m().devices.rows.contains { $0.kind != .computer } ? (m().savedHint ? nil : "没有显示「已自动保存」") : "没有平板/手机设备，跳过" }))
+        steps.append(("设备设置保存后显示反馈", {
+            guard let row = m().devices.rows.first else { return }
+            m().devices.update(row)
+        }, { m().devices.rows.isEmpty || m().savedHint ? nil : "没有显示「已自动保存」" }))
 
         var i = 0
         func next() {

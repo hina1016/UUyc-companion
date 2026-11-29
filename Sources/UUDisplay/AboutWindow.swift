@@ -25,10 +25,9 @@ private struct OpenSource: Identifiable {
 
 private enum AboutInfo {
     static let repository = "https://github.com/hina1016/UUyc-companion"
-    static let maintainer: [ExternalLink] = [
-        ExternalLink(title: "GitHub 主页", url: "https://github.com/r0n9",
-                     icon: .symbol("person.crop.circle")),
-        ExternalLink(title: "反馈问题", url: repository + "/issues", icon: .symbol("bubble.left")),
+    static let upstreamLinks: [ExternalLink] = [
+        ExternalLink(title: "GitHub 主页", url: "https://github.com/r0n9", icon: .symbol("person.crop.circle")),
+        ExternalLink(title: "上游维护仓库", url: "https://github.com/r0n9/UUyc-companion", icon: .symbol("arrow.triangle.branch")),
     ]
 
     static let originalAuthor: [ExternalLink] = [
@@ -95,18 +94,14 @@ private struct AboutView: View {
             Text("基于 r0n9 维护版与 AoyamaShou 的原项目，自动匹配远程设备分辨率，改善 Mac 版 UU远程 的显示体验。")
                 .fixedSize(horizontal: false, vertical: true)
 
+            section("当前维护者") {
+                Text("hina1016").font(.body.bold())
+            }
+
             section("上游维护者") {
                 HStack(spacing: 8) {
                     Text("r0n9").font(.body.bold())
-                    ForEach(AboutInfo.maintainer) { link in
-                        Button { AboutInfo.open(link.url) } label: {
-                            HStack(spacing: 5) {
-                                LinkIconView(icon: link.icon).frame(width: 16)
-                                Text(link.title)
-                            }
-                        }
-                        .help(link.url)
-                    }
+                    linkButtons(AboutInfo.upstreamLinks)
                 }
                 Text("此维护版优化反复连接与分辨率调整时的稳定性。")
                     .foregroundStyle(.secondary)
@@ -115,15 +110,7 @@ private struct AboutView: View {
             section("原作者") {
                 Text("AoyamaShou").font(.body.bold())
                 HStack(spacing: 8) {
-                    ForEach(AboutInfo.originalAuthor) { link in
-                        Button { AboutInfo.open(link.url) } label: {
-                            HStack(spacing: 5) {
-                                LinkIconView(icon: link.icon).frame(width: 16)
-                                Text(link.title)
-                            }
-                        }
-                        .help(link.url)
-                    }
+                    linkButtons(AboutInfo.originalAuthor)
                 }
             }
 
@@ -153,6 +140,9 @@ private struct AboutView: View {
             }
 
             HStack {
+                if let notices = Bundle.main.url(forResource: "OpenSourceLicenses", withExtension: "txt") {
+                    Button("开源许可全文") { NSWorkspace.shared.open(notices) }
+                }
                 Spacer()
                 Button(model.debugOn ? "Debug：隐藏编号" : "Debug：显示编号") { model.toggleDebug() }
                     .controlSize(.small)
@@ -160,6 +150,18 @@ private struct AboutView: View {
         }
         .padding(24)
         .frame(width: 560)
+    }
+
+    private func linkButtons(_ links: [ExternalLink]) -> some View {
+        ForEach(links) { link in
+            Button { AboutInfo.open(link.url) } label: {
+                HStack(spacing: 5) {
+                    LinkIconView(icon: link.icon).frame(width: 16)
+                    Text(link.title)
+                }
+            }
+            .help(link.url)
+        }
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {

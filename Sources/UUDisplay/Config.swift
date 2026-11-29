@@ -1,16 +1,9 @@
 // 设备类型与配置持久化
 import Foundation
 
-enum DeviceKind: String, Codable, CaseIterable, Identifiable {
+// 保留旧版设备类型字段兼容已保存的配置；新配置的显示行为由 displayPolicy 决定。
+enum DeviceKind: String, Codable {
     case computer, tablet, phone
-    var id: String { rawValue }
-    var label: String {
-        switch self {
-        case .computer: return "电脑"
-        case .tablet: return "平板"
-        case .phone: return "手机"
-        }
-    }
 }
 
 enum Presets {
@@ -19,6 +12,33 @@ enum Presets {
         if isComputerGroup { return .computer }
         return name.lowercased().contains("pad") ? .tablet : .phone
     }
+}
+
+struct UUDevice: Hashable {
+    let name: String
+    let isComputerGroup: Bool
+    let isSelf: Bool
+    /// UU 图标里的系统类型：macos / ios / android / windows…
+    var platform: String = ""
+}
+
+enum DeviceGroup: String, Codable {
+    case computer, mobile
+
+    var title: String { self == .computer ? "电脑" : "手机/平板" }
+}
+
+enum DisplayPolicy: String, Codable {
+    case group, custom, unmanaged
+}
+
+struct DisplayPreset: Codable, Hashable {
+    var width: Int
+    var height: Int
+    var hiDPI: Bool
+
+    var isValid: Bool { DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height) }
+    var summary: String { "\(width)×\(height) · \(hiDPI ? "2× HiDPI" : "1×")" }
 }
 
 struct DeviceConfig: Codable, Identifiable, Hashable {
@@ -31,11 +51,29 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     /// 从 UU「全部设备」导入时记下的分组与系统类型（用于按 UU 的样子分组、显示图标）
     var uuComputer: Bool?
     var platform: String?
+    var groupOverride: DeviceGroup?
+    var displayPolicy: DisplayPolicy?
     var id: String { name }
-    var inComputerGroup: Bool { uuComputer ?? (kind == .computer) }
+
+    var sourceGroup: DeviceGroup {
+        if let uuComputer { return uuComputer ? .computer : .mobile }
+        switch platform {
+        case "macos", "windows": return .computer
+        case "ios", "android": return .mobile
+        default: return kind == .computer ? .computer : .mobile
+        }
+    }
+    var group: DeviceGroup { sourceGroup == .computer ? .computer : (groupOverride ?? .mobile) }
+    var policy: DisplayPolicy {
+        if let displayPolicy { return displayPolicy }
+        // 旧版把“不指定分辨率”写为 .computer，关闭后还会留下上次的宽高。
+        if kind == .computer { return sourceGroup == .mobile || hasSize ? .unmanaged : .group }
+        return hasSize ? .custom : .group
+    }
+    var preset: DisplayPreset { DisplayPreset(width: width, height: height, hiDPI: hiDPI) }
 
     /// 填了合理的分辨率才建虚拟屏
-    var hasSize: Bool { DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height) }
+    var hasSize: Bool { preset.isValid }
     static let validSize = 320...16384
 
     var desktopWidth: Int { hiDPI ? width / 2 : width }
@@ -45,12 +83,52 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     }
 
     static func make(name: String, kind: DeviceKind) -> DeviceConfig {
-        DeviceConfig(name: name, kind: kind, width: 0, height: 0)
+        DeviceConfig(name: name, kind: kind, width: 0, height: 0, displayPolicy: .group)
     }
 }
 
 struct AppConfig: Codable {
     var devices: [DeviceConfig] = []
+    // 暂未列出的设备只保留偏好，不能触发建屏。UU 目前按设备名称识别。
+    var absentDevices: [DeviceConfig]?
+    var computerPreset: DisplayPreset?
+    var mobilePreset: DisplayPreset?
+
+    func defaultPreset(for group: DeviceGroup) -> DisplayPreset? {
+        group == .computer ? computerPreset : mobilePreset
+    }
+
+    func resolvedDevice(named name: String?) -> DeviceConfig? {
+        guard var row = devices.first(where: { $0.name == name }) else { return nil }
+        switch row.policy {
+        case .unmanaged: return nil
+        case .custom: return row.hasSize ? row : nil
+        case .group:
+            guard let preset = defaultPreset(for: row.group), preset.isValid else { return nil }
+            row.width = preset.width
+            row.height = preset.height
+            row.hiDPI = preset.hiDPI
+            return row
+        }
+    }
+
+    mutating func importDevices(_ found: [UUDevice]) {
+        let remote = found.filter { !$0.isSelf }
+        guard !found.isEmpty else { return }
+        let known = devices + (absentDevices ?? [])
+        devices = remote.map { device in
+            var row = known.first { $0.name == device.name }
+                ?? DeviceConfig.make(name: device.name, kind: Presets.guessKind(name: device.name, isComputerGroup: device.isComputerGroup))
+            row.uuComputer = device.isComputerGroup
+            row.platform = device.platform
+            row.displayPolicy = row.policy
+            return row
+        }
+        let visible = Set(devices.map(\.name))
+        let absent = known.filter { !visible.contains($0.name) }
+        absentDevices = absent.isEmpty ? nil : absent
+    }
+
     var paused = false
     /// 远程时关闭物理屏（缺省关闭，在设置里开启；可选类型以兼容旧配置文件）
     var disablePhysical: Bool?
@@ -67,27 +145,29 @@ final class ConfigStore {
 
     static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("UUDisplay", isDirectory: true)
-    private let url = ConfigStore.dir.appendingPathComponent("config.json")
+    private let url: URL
 
+    private var current: AppConfig
     var config: AppConfig {
-        didSet { save() }
+        get { current }
+        set {
+            // 暂停、恢复等既有控制操作即使磁盘暂不可写，也要在本次运行中生效。
+            do { try persist(newValue) } catch { current = newValue }
+        }
     }
 
     var isConfigured: Bool { !config.devices.isEmpty }
 
-    private init() {
-        try? FileManager.default.createDirectory(at: ConfigStore.dir, withIntermediateDirectories: true)
-        config = (try? JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: url))) ?? AppConfig()
+    init(directory: URL = ConfigStore.dir) {
+        url = directory.appendingPathComponent("config.json")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        current = (try? JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: url))) ?? AppConfig()
     }
 
-    func device(named name: String?) -> DeviceConfig? {
-        guard let name else { return nil }
-        return config.devices.first { $0.name == name }
-    }
-
-    private func save() {
+    func persist(_ next: AppConfig) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(config).write(to: url, options: .atomic)
+        try enc.encode(next).write(to: url, options: .atomic)
+        current = next
     }
 }

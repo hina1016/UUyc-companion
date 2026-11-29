@@ -1,5 +1,6 @@
 //  CGVirtualDisplay 私有 API 声明（macOS 14+）
 //  来源：FreeDisplay (MIT) https://github.com/huberdf/FreeDisplay ，属性名与 Chromium virtual_display_mac_util.mm 一致
+//  Chromium source notice: Copyright 2022 The Chromium Authors. See docs/VirtualDisplay-Notices.txt.
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>

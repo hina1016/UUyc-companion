@@ -42,6 +42,17 @@ cp -R "$(dirname "$BIN")/PermissionFlow_PermissionFlow.bundle" "$APP/Contents/Re
 cp Assets/Tour/*.png "$APP/Contents/Resources/"
 # App 图标与菜单栏模板图（见 Assets/AppIcon/README.md）
 cp Assets/AppIcon/AppIcon.icns Assets/AppIcon/MenuBarIconTemplate.png Assets/AppIcon/MenuBarIconTemplate@2x.png "$APP/Contents/Resources/"
+# 连同各来源的版权、授权条款与免责声明打入应用，供「关于」离线打开。
+{
+  printf '%s\n\n' 'UUyc companion · AoyamaShou / r0n9 / hina1016'
+  cat LICENSE
+  printf '\n\n%s\n\n' 'PermissionFlow（含 SystemSettingsKit）'
+  cat Vendor/PermissionFlow/LICENSE
+  printf '\n\n%s\n\n' 'TourKit'
+  cat Vendor/TourKit/LICENSE
+  printf '\n\n'
+  cat docs/VirtualDisplay-Notices.txt
+} > "$APP/Contents/Resources/OpenSourceLicenses.txt"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -2,28 +2,6 @@ import Foundation
 import AVFoundation
 
 // 编译实际 Coordinator 与重连状态机，替代 UU、显示器和用户配置，避免访问真实服务。
-enum DeviceKind { case computer, tablet, phone }
-struct DeviceConfig: Equatable {
-    let name: String
-    let kind: DeviceKind
-    let width: Int
-    let height: Int
-    var hiDPI = true
-    var hasSize: Bool { width > 0 && height > 0 }
-    var sizeLabel: String { "\(width)×\(height)" }
-}
-struct AppConfig {
-    var devices: [DeviceConfig] = []
-    var paused = false
-    var disablePhysical: Bool? = true
-    var shouldDisablePhysical: Bool { disablePhysical ?? false }
-}
-final class ConfigStore {
-    static let dir = FileManager.default.temporaryDirectory
-    static let shared = ConfigStore()
-    var config = AppConfig()
-    func device(named name: String) -> DeviceConfig? { config.devices.first { $0.name == name } }
-}
 enum PhysicalDisplays { static var available = true }
 enum Log { static func info(_ message: String) {} }
 final class AudioCaptureMonitor {
@@ -51,6 +29,8 @@ final class DisplayManager {
     var onChange: (() -> Void)?
     var canDisableForConnection: () -> Bool = { true }
     var shouldDisablePhysical: () -> Bool = { false }
+    var queued: DeviceConfig?
+    var deferCreation = false
     var current: DeviceConfig?
     var activeDisplayID: UInt32?
     var physicalOff = false
@@ -68,6 +48,7 @@ final class DisplayManager {
         current?.width == cfg.width && current?.height == cfg.height && current?.hiDPI == cfg.hiDPI
     }
     func create(_ cfg: DeviceConfig) {
+        if deferCreation { queued = cfg; return }
         creations += 1
         current = cfg
         activeDisplayID = UInt32(creations)
@@ -76,6 +57,7 @@ final class DisplayManager {
     }
     func remove(completion: (() -> Void)? = nil) {
         removals += 1
+        queued = nil
         current = nil
         activeDisplayID = nil
         physicalOff = false
@@ -118,6 +100,7 @@ private final class Fixture {
     let marker: URL
     let window: AudioReconnectWindow
     let coordinator: Coordinator
+    let store: ConfigStore
     init(directory: URL, writable: Bool = true) throws {
         let path = directory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
@@ -125,13 +108,14 @@ private final class Fixture {
         let clock = self.clock
         window = AudioReconnectWindow(url: marker, pid: 123,
             now: { clock.uptime }, schedule: { delay, work in clock.tasks.append((clock.uptime + delay, work)) })
-        ConfigStore.shared.config = AppConfig(devices: [
+        store = ConfigStore(directory: path)
+        store.config = AppConfig(devices: [
             DeviceConfig(name: "iPad", kind: .tablet, width: 2360, height: 1640),
             DeviceConfig(name: "phone", kind: .phone, width: 2400, height: 1080),
             DeviceConfig(name: "computer", kind: .computer, width: 0, height: 0)
-        ])
+        ], disablePhysical: true)
         UUReader.names = nil
-        coordinator = Coordinator(audioReconnect: window)
+        coordinator = Coordinator(store: store, audioReconnect: window)
         coordinator.start()
         connect("iPad")
     }
@@ -347,7 +331,7 @@ private final class Fixture {
 
         let cancelActions: [(Coordinator) -> Void] = [
             { $0.restorePhysical() }, { $0.setPaused(true) }, { $0.setDisablePhysical(false) },
-            { $0.configChanged() }, { $0.shutdown {} }
+            { $0.shutdown {} }
         ]
         for action in cancelActions {
             let fixture = try Fixture(directory: root)
@@ -359,6 +343,58 @@ private final class Fixture {
             fixture.clock.advance(20)
             precondition(fixture.coordinator.display.removals == removals)
         }
+        let grouped = try Fixture(directory: root)
+        let prior = grouped.store.config
+        grouped.store.config.mobilePreset = DisplayPreset(width: 3008, height: 1692, hiDPI: true)
+        grouped.coordinator.configChanged(previous: prior)
+        precondition(grouped.coordinator.display.creations == 1, "Unrelated group change rebuilt an override")
+        let custom = grouped.store.config
+        grouped.store.config.devices[0].displayPolicy = .group
+        grouped.coordinator.configChanged(previous: custom)
+        precondition(grouped.coordinator.display.current?.desktopWidth == 1504)
+        grouped.arm()
+        grouped.disconnect()
+        let beforeOtherGroup = grouped.store.config
+        grouped.store.config.computerPreset = DisplayPreset(width: 1920, height: 1080, hiDPI: false)
+        grouped.coordinator.configChanged(previous: beforeOtherGroup)
+        precondition(grouped.window.isArmed, "Editing unrelated defaults cancelled reconnect")
+        grouped.connect("iPad")
+        precondition(!grouped.window.isArmed && grouped.coordinator.display.creations == 2)
+        grouped.connect("computer")
+        precondition(grouped.coordinator.display.current?.width == 1920)
+        grouped.arm()
+        grouped.disconnect()
+        let beforeDisabling = grouped.store.config
+        grouped.store.config.computerPreset = nil
+        grouped.coordinator.configChanged(previous: beforeDisabling)
+        precondition(!grouped.window.isArmed && !grouped.coordinator.display.isActive)
+
+        let queued = try Fixture(directory: root)
+        queued.disconnect()
+        queued.store.config.computerPreset = DisplayPreset(width: 2560, height: 1440, hiDPI: false)
+        queued.coordinator.display.deferCreation = true
+        queued.connect("computer")
+        precondition(queued.coordinator.display.queued != nil && !queued.coordinator.display.isActive)
+        let enabled = queued.store.config
+        queued.store.config.computerPreset = nil
+        queued.coordinator.configChanged(previous: enabled)
+        precondition(queued.coordinator.display.queued == nil && !queued.coordinator.display.physicalOff)
+
+        let sharedSize = try Fixture(directory: root)
+        sharedSize.store.config.computerPreset = sharedSize.store.config.devices[0].preset
+        sharedSize.connect("computer")
+        precondition(sharedSize.coordinator.display.current?.name == "iPad")
+        sharedSize.arm()
+        sharedSize.disconnect()
+        let beforePad = sharedSize.store.config
+        sharedSize.store.config.devices[0].displayPolicy = .unmanaged
+        sharedSize.coordinator.configChanged(previous: beforePad)
+        precondition(sharedSize.window.isArmed && sharedSize.coordinator.display.isActive)
+        let beforeComputer = sharedSize.store.config
+        sharedSize.store.config.computerPreset = nil
+        sharedSize.coordinator.configChanged(previous: beforeComputer)
+        precondition(!sharedSize.window.isArmed && !sharedSize.coordinator.display.isActive)
+
         let wedged = try Fixture(directory: root)
         wedged.arm()
         wedged.disconnect()

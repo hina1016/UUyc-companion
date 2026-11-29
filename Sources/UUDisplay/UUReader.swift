@@ -2,14 +2,6 @@
 import AppKit
 import ApplicationServices
 
-struct UUDevice: Hashable {
-    let name: String
-    let isComputerGroup: Bool
-    let isSelf: Bool
-    /// UU 图标里的系统类型：macos / ios / android / windows…
-    var platform: String = ""
-}
-
 enum UUReader {
     static let bundleID = "com.netease.uuremote"
 

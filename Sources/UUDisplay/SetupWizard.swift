@@ -1,80 +1,128 @@
-// 设备配置面板（设置窗口第一栏）：只列出从 UU「全部设备」导入的设备，为平板和手机填写虚拟屏分辨率，改动自动保存
+// 控制端设置：UU 来源组、用户分组与显示策略分别保存。
 import AppKit
 import SwiftUI
 
+enum PresetTarget: Equatable {
+    case group(DeviceGroup)
+    case device(String)
+}
+
 final class WizardModel: ObservableObject {
-    @Published var rows: [DeviceConfig] = [] {
-        didSet { if !loading { scheduleSave() } }
-    }
+    @Published private(set) var config: AppConfig
     @Published var message: String?
+    @Published var saveError: String?
     @Published var trusted = UUReader.isTrusted
     @Published var collapsedComputers = false
     @Published var collapsedMobiles = false
+    @Published var editing: PresetTarget?
+    @Published var useVirtual = false
+    @Published var width = ""
+    @Published var height = ""
+    @Published var hiDPI = false
+    var onSaved: ((AppConfig) -> Void)?
+    private let store: ConfigStore
 
-    /// 自动保存后回调（设置窗口借此重新应用配置、显示「已自动保存」）
-    var onSaved: (() -> Void)?
-
-    private let store = ConfigStore.shared
-    private var loading = false
-    private var saveWork: DispatchWorkItem?
-
-    init() { load() }
-
-    var computers: [Binding<DeviceConfig>] { bindings { $0.inComputerGroup } }
-    var mobiles: [Binding<DeviceConfig>] { bindings { !$0.inComputerGroup } }
-
-    private func bindings(_ keep: @escaping (DeviceConfig) -> Bool) -> [Binding<DeviceConfig>] {
-        rows.filter(keep).map { row in
-            Binding(get: { [weak self] in self?.rows.first { $0.name == row.name } ?? row },
-                    set: { [weak self] new in
-                        guard let self, let i = self.rows.firstIndex(where: { $0.name == row.name }) else { return }
-                        self.rows[i] = new
-                    })
-        }
+    init(store: ConfigStore = .shared) {
+        self.store = store
+        config = store.config
     }
 
-    /// 从 UU远程「全部设备」导入；读到设备就以它为准并自动保存，读不到则保留已保存的列表
+    var rows: [DeviceConfig] { config.devices }
+
     func load() {
-        loading = true
-        defer { loading = false }
         trusted = UUReader.isTrusted
-        rows = store.config.devices
         guard trusted else {
-            message = "需要先完成授权，才能读到 UU远程 里的设备。授权后点「导入设备列表」。"
+            message = "授权后可从 UU远程导入设备。"
             return
         }
         if !UUReader.hasMainWindow { UUReader.showMainWindow(); Thread.sleep(forTimeInterval: 1) }
-        let found = (UUReader.readDevices() ?? []).filter { !$0.isSelf }
-        guard !found.isEmpty else {
-            message = "没有读到设备列表。请打开UU远程，点击「全部设备」页面，再回到本软件，点「导入设备列表」。"
+        guard let found = UUReader.readDevices(), !found.isEmpty else {
+            message = "请打开 UU远程的「全部设备」页面，再点「导入设备列表」。"
             return
         }
-        // 已有设置保留；新设备：电脑不指定分辨率，平板/手机的分辨率留空由用户填写
-        rows = found.map { d in
-            var cfg = store.device(named: d.name)
-                ?? DeviceConfig.make(name: d.name, kind: Presets.guessKind(name: d.name, isComputerGroup: d.isComputerGroup))
-            cfg.uuComputer = d.isComputerGroup
-            cfg.platform = d.platform
-            return cfg
+        guard save({ $0.importDevices(found) }) else { return }
+        message = "已从 UU远程导入 \(rows.count) 台设备（不含这台 Mac）。"
+    }
+
+    @discardableResult
+    private func save(_ change: (inout AppConfig) -> Void) -> Bool {
+        let previous = store.config
+        var next = previous
+        change(&next)
+        do {
+            try store.persist(next)
+        } catch {
+            saveError = "无法保存设置，请检查可用磁盘空间和配置目录的写入权限。"
+            return false
         }
-        message = "已从 UU远程 导入 \(found.count) 台设备（不含这台 Mac），并已自动保存。"
-        save()
+        saveError = nil
+        config = next
+        onSaved?(previous)
+        return true
     }
 
-    /// 输入分辨率时逐字触发，稍等再保存，避免按半截数字建虚拟屏
-    private func scheduleSave() {
-        saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.save() }
-        saveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    @discardableResult
+    func update(_ row: DeviceConfig) -> Bool {
+        guard let index = rows.firstIndex(where: { $0.name == row.name }) else { return false }
+        return save { $0.devices[index] = row }
     }
 
-    func save() {
-        saveWork?.cancel()
-        // 宽高要么都没填，要么都在合理范围内（避免填到一半就保存）
-        guard rows.allSatisfy({ $0.kind == .computer || $0.hasSize || ($0.width == 0 && $0.height == 0) }) else { return }
-        store.config.devices = rows
-        onSaved?()
+    func move(_ row: DeviceConfig) {
+        guard row.sourceGroup == .mobile else { return }
+        var moved = row
+        moved.groupOverride = row.group == .mobile ? .computer : nil
+        update(moved)
+    }
+
+    func setPolicy(_ policy: DisplayPolicy, for row: DeviceConfig) {
+        var changed = row
+        changed.displayPolicy = policy
+        update(changed)
+    }
+
+    func edit(_ target: PresetTarget) {
+        let preset: DisplayPreset?
+        switch target {
+        case .group(let group): preset = config.defaultPreset(for: group)
+        case .device(let name):
+            guard let row = rows.first(where: { $0.name == name }) else { return }
+            preset = row.hasSize ? row.preset : config.defaultPreset(for: row.group)
+        }
+        useVirtual = preset != nil || target.isDevice
+        width = preset.map { String($0.width) } ?? ""
+        height = preset.map { String($0.height) } ?? ""
+        hiDPI = preset?.hiDPI ?? false
+        editing = target
+    }
+
+    var draftPreset: DisplayPreset? {
+        guard let w = Int(width), let h = Int(height) else { return nil }
+        let preset = DisplayPreset(width: w, height: h, hiDPI: hiDPI)
+        return preset.isValid ? preset : nil
+    }
+
+    func applyDraft() {
+        guard let editing, !useVirtual || draftPreset != nil else { return }
+        let preset = useVirtual ? draftPreset : nil
+        switch editing {
+        case .group(.computer): guard save({ $0.computerPreset = preset }) else { return }
+        case .group(.mobile): guard save({ $0.mobilePreset = preset }) else { return }
+        case .device(let name):
+            guard let preset, var row = rows.first(where: { $0.name == name }) else { return }
+            row.displayPolicy = .custom
+            row.width = preset.width
+            row.height = preset.height
+            row.hiDPI = preset.hiDPI
+            guard update(row) else { return }
+        }
+        self.editing = nil
+    }
+}
+
+private extension PresetTarget {
+    var isDevice: Bool {
+        if case .device = self { return true }
+        return false
     }
 }
 
@@ -117,142 +165,185 @@ struct DeviceIcon: View {
         case "macos", "ios": Image(systemName: "apple.logo").font(.system(size: 17, weight: .medium))
         case "android": AndroidGlyph().frame(width: 20, height: 20)
         case "windows": Image(systemName: "square.grid.2x2.fill").font(.system(size: 15))
-        default: Image(systemName: cfg.inComputerGroup ? "desktopcomputer" : "ipad.and.iphone").font(.system(size: 15))
+        default: Image(systemName: cfg.sourceGroup == .computer ? "desktopcomputer" : "ipad.and.iphone").font(.system(size: 15))
         }
     }
 }
 
-// MARK: - 设备卡片
+private struct PresetEditor: View {
+    @ObservedObject var model: WizardModel
+    let target: PresetTarget
 
-struct DeviceRow: View {
-    @Binding var cfg: DeviceConfig
-
-    /// 两档：无须定义（=电脑，不调整）/ 自定义分辨率
-    private var customBinding: Binding<Bool> {
-        Binding(get: { cfg.kind != .computer }, set: { custom in
-            if custom {
-                cfg.kind = Presets.guessKind(name: cfg.name, isComputerGroup: false)
-            } else {
-                cfg.kind = .computer
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch target {
+            case .group(let group):
+                Text("\(group.title)组默认设置").font(.headline)
+                Picker("虚拟屏", selection: $model.useVirtual) {
+                    Text("由 UU 远程决定").tag(false)
+                    Text("指定虚拟屏").tag(true)
+                }.pickerStyle(.segmented).labelsHidden()
+            case .device(let name): Text("\(name) · 单独设置").font(.headline)
             }
-        })
+            if model.useVirtual {
+                HStack {
+                    Text("分辨率")
+                    Spacer()
+                    Menu("常用尺寸…") {
+                        Section("通用") {
+                            sizeOption("1080p", 1920, 1080)
+                            sizeOption("1440p", 2560, 1440)
+                            sizeOption("4K UHD", 3840, 2160)
+                            sizeOption("20∶9", 2400, 1080)
+                            sizeOption("16∶10", 2560, 1600)
+                        }
+                        Section("MacBook Pro · PROLED XDR") {
+                            sizeOption("14 英寸", 3024, 1986)
+                            sizeOption("16 英寸", 3472, 2266)
+                        }
+                        Section("iPad Pro · M4 / M5") {
+                            sizeOption("11 英寸", 2420, 1668)
+                            sizeOption("13 英寸", 2752, 2064)
+                        }
+                        Section("OPPO") {
+                            sizeOption("Pad 4 Pro · 13.2 英寸", 3392, 2400)
+                        }
+                    }.fixedSize()
+                }
+                HStack {
+                    TextField("宽", text: $model.width).accessibilityLabel("宽度")
+                    Text("×").foregroundStyle(.secondary)
+                    TextField("高", text: $model.height).accessibilityLabel("高度")
+                    Text("像素").foregroundStyle(.secondary)
+                }
+                Picker("桌面缩放", selection: $model.hiDPI) {
+                    Text("原尺寸桌面（1×）").tag(false)
+                    Text("放大桌面（2× HiDPI）").tag(true)
+                }
+                if let preset = model.draftPreset {
+                    let scale = preset.hiDPI ? 2 : 1
+                    Text("桌面工作区 \(String(preset.width / scale))×\(String(preset.height / scale))")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("宽和高各填 320–16384 像素。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let error = model.saveError { Text(error).font(.caption).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("取消") { model.editing = nil }.keyboardShortcut(.cancelAction)
+                Button("应用") { model.applyDraft() }.keyboardShortcut(.defaultAction)
+                    .disabled(model.useVirtual && model.draftPreset == nil)
+            }
+        }.padding(16).frame(width: 310)
     }
 
-    /// 0 显示为空（显示灰字「宽」「高」）
-    private func sizeBinding(_ key: WritableKeyPath<DeviceConfig, Int>) -> Binding<Int?> {
-        Binding(get: { cfg[keyPath: key] == 0 ? nil : cfg[keyPath: key] }, set: { cfg[keyPath: key] = $0 ?? 0 })
+    private func sizeOption(_ title: String, _ width: Int, _ height: Int) -> some View {
+        Button("\(title) · \(String(width))×\(String(height))") {
+            model.width = String(width)
+            model.height = String(height)
+        }
+    }
+}
+
+private extension View {
+    func presetEditor(_ target: PresetTarget, model: WizardModel) -> some View {
+        popover(isPresented: Binding(get: { model.editing == target }, set: { shown in
+            if !shown && model.editing == target { model.editing = nil }
+        })) { PresetEditor(model: model, target: target) }
+    }
+}
+
+private struct DeviceRow: View {
+    let row: DeviceConfig
+    @ObservedObject var model: WizardModel
+
+    private var policyLabel: String {
+        switch row.policy {
+        case .group: return "使用\(row.group.title)组默认设置"
+        case .custom: return "单独设置"
+        case .unmanaged: return "由 UU 远程决定"
+        }
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            DeviceIcon(cfg: cfg)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(cfg.name).font(.system(size: 14)).lineLimit(1)
-                if cfg.kind != .computer && !cfg.hasSize {
-                    Text("填写后才会准备虚拟屏").font(.caption).foregroundStyle(.orange).lineLimit(1)
+            DeviceIcon(cfg: row)
+            Text(row.name).lineLimit(1).truncationMode(.middle).help(row.name)
+            Spacer()
+            if let effective = model.config.resolvedDevice(named: row.name) {
+                Text(effective.preset.summary).foregroundStyle(.secondary)
+            }
+            Menu(policyLabel) {
+                Button("使用\(row.group.title)组默认设置") { model.setPolicy(.group, for: row) }
+                Button("单独设置…") { model.edit(.device(row.name)) }
+                Button("由 UU 远程决定") { model.setPolicy(.unmanaged, for: row) }
+            }
+            .fixedSize().presetEditor(.device(row.name), model: model)
+            if row.sourceGroup == .mobile {
+                Menu {
+                    Button(row.group == .mobile ? "移到电脑组" : "移回手机/平板组") { model.move(row) }
+                } label: {
+                    Label("\(row.name)的分组选项", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                 }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help("\(row.name)的分组选项")
             }
-            .frame(width: 160, alignment: .leading)
-            Picker("", selection: customBinding) {
-                Text("不指定分辨率").tag(false)
-                Text("自定义分辨率").tag(true)
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 190)
-
-            if cfg.kind == .computer {
-                Text("不指定虚拟屏分辨率，由UU远程决定").foregroundStyle(.secondary)
-            } else {
-                TextField("宽", value: sizeBinding(\.width), format: .number.grouping(.never))
-                    .frame(width: 62).multilineTextAlignment(.trailing)
-                Text("×")
-                TextField("高", value: sizeBinding(\.height), format: .number.grouping(.never))
-                    .frame(width: 62)
-                Text("像素").foregroundStyle(.secondary)
-                Picker("桌面缩放", selection: $cfg.hiDPI) {
-                    Text("原尺寸桌面（1×）").tag(false)
-                    Text("放大桌面（2× HiDPI）").tag(true)
-                }
-                .labelsHidden().fixedSize()
-                .help(cfg.hasSize ? cfg.sizeLabel : "原尺寸按填写的宽高显示；2× 将桌面宽高各减半。")
-            }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 56)
+        .padding(.horizontal, 14).frame(minHeight: 48)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.08)))
-    }
-}
-
-/// 仿 UU「全部设备」的分组标题：⌄ 电脑 3
-struct DeviceGroupHeader: View {
-    let title: String
-    let count: Int
-    @Binding var collapsed: Bool
-
-    var body: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.2)) { collapsed.toggle() }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
-                    .rotationEffect(.degrees(collapsed ? -90 : 0))
-                Text(title).font(.system(size: 13, weight: .semibold))
-                Text("\(count)").foregroundStyle(.secondary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.top, 6)
     }
 }
 
 struct WizardView: View {
     @ObservedObject var model: WizardModel
     var openPermissions: (() -> Void)?
-    /// 嵌入设置窗口时使用面板标题与自适应宽度
     var embedded = false
     var savedHint = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text("为UU远程中已登录的设备指定虚拟屏的分辨率").font(.title2.bold())
+                Text("控制设备的虚拟屏设置").font(.title2.bold())
                 Spacer()
                 if savedHint { Label("已自动保存", systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
                 Button("导入设备列表") { model.load() }
             }
-            if let m = model.message { Text(m).foregroundStyle(.secondary) }
-            if !model.trusted {
-                Button("去授权…") { openPermissions?() }
-            }
+            if let error = model.saveError { Text(error).foregroundStyle(.red) }
+            else if let message = model.message { Text(message).foregroundStyle(.secondary) }
+            if !model.trusted { Button("去授权…") { openPermissions?() } }
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    let computers = model.computers
-                    if !computers.isEmpty {
-                        DeviceGroupHeader(title: "电脑", count: computers.count, collapsed: $model.collapsedComputers)
-                        if !model.collapsedComputers {
-                            ForEach(computers, id: \.wrappedValue.id) { DeviceRow(cfg: $0) }
-                        }
-                    }
-                    let mobiles = model.mobiles
-                    if !mobiles.isEmpty {
-                        DeviceGroupHeader(title: "手机/平板", count: mobiles.count, collapsed: $model.collapsedMobiles)
-                        if !model.collapsedMobiles {
-                            Text("💡 不知道屏幕分辨率？问问 AI：「<我的设备名称及型号>的屏幕物理分辨率是多少？」把查到的数字填进来，单位是像素，大的数字填在左边。")
-                                .font(.callout).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            ForEach(mobiles, id: \.wrappedValue.id) { DeviceRow(cfg: $0) }
-                        }
-                    }
-                }
-                .padding(.trailing, 4)
-            }
-            .frame(minHeight: 220)
+                    section(.computer, collapsed: $model.collapsedComputers)
+                    section(.mobile, collapsed: $model.collapsedMobiles)
+                }.padding(.trailing, 4)
+            }.frame(minHeight: 220)
         }
         .padding(embedded ? 24 : 20)
         .frame(minWidth: embedded ? nil : 860, minHeight: 460)
+    }
+
+    @ViewBuilder private func section(_ group: DeviceGroup, collapsed: Binding<Bool>) -> some View {
+        let rows = model.rows.filter { $0.group == group }
+        HStack {
+            Button { collapsed.wrappedValue.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: collapsed.wrappedValue ? "chevron.right" : "chevron.down").frame(width: 12)
+                    Text(group.title).font(.headline)
+                    Text("\(rows.count) 台").foregroundStyle(.secondary)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Spacer()
+            Text("默认：\(model.config.defaultPreset(for: group)?.summary ?? "由 UU 远程决定")")
+                .foregroundStyle(.secondary)
+            Button("编辑…") { model.edit(.group(group)) }
+                .accessibilityLabel("编辑\(group.title)组默认设置")
+                .presetEditor(.group(group), model: model)
+        }.padding(.vertical, 4)
+        if !collapsed.wrappedValue {
+            ForEach(rows) { row in DeviceRow(row: row, model: model) }
+        }
     }
 }

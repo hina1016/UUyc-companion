@@ -28,7 +28,7 @@ final class SettingsModel: ObservableObject {
     @Published var audioCapture = AudioCaptureStatus()
 
     let devices = WizardModel()
-    var onConfigChanged: (() -> Void)?
+    var onConfigChanged: ((AppConfig) -> Void)?
     var setDisablePhysical: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
@@ -45,7 +45,7 @@ final class SettingsModel: ObservableObject {
         autoVirtual = !store.config.paused
         disablePhysical = store.config.shouldDisablePhysical
         watchdogEnabled = store.config.shouldRunWatchdog
-        devices.onSaved = { [weak self] in self?.devicesSaved() }
+        devices.onSaved = { [weak self] previous in self?.devicesSaved(previous: previous) }
     }
 
     var fallbackAvailable: Bool { autoVirtual && disablePhysical }
@@ -77,8 +77,8 @@ final class SettingsModel: ObservableObject {
     }
 
     /// 设备列表自动保存后：按新配置重新应用，并短暂显示「已自动保存」
-    func devicesSaved() {
-        onConfigChanged?()
+    func devicesSaved(previous: AppConfig) {
+        onConfigChanged?(previous)
         savedHint = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.savedHint = false }
     }
@@ -304,7 +304,7 @@ struct ControlledPanel: View {
             }
             Divider()
             row("自动准备虚拟屏",
-                "远程开始时自动准备名为\"UUyc Companion\"的虚拟屏，供平板或手机使用，须手工选择此屏幕，则可实现远程时上下无黑边且文字清晰；\n远程结束时会自动关闭。",
+                "远程开始时自动准备名为\"UUyc Companion\"的虚拟屏，供控制设备使用，须手工选择此屏幕，则可实现远程时上下无黑边且文字清晰；\n远程结束时会自动关闭。",
                 isOn: Binding(get: { model.autoVirtual }, set: { model.toggleAutoVirtual($0) }))
             Divider()
             row("远程时关闭除虚拟屏之外的所有屏幕",
@@ -417,7 +417,7 @@ struct FallbackPanel: View {
 private struct QuickStartView: View {
     private let steps = [
         "将所有打算用于远程的平板、手机、电脑，都下载并登录同一个UU远程帐号，本软件会自动读取已登录的设备列表。",
-        "咨询AI您设备的物理分辨率，并将分辨率填入列表中。不要除以2，填查到的分辨率就好。",
+        "在「控制端设置」点组标题右侧的「编辑…」填写横屏像素与缩放；某台设备也可以选「单独设置…」。",
         "启用“自动准备虚拟屏”功能，远程时会多一个名为\"UUyc Companion\"的虚拟屏幕，选择它就会实现无黑边的高清的画面。",
         "若不想手工切，或多显示器下，遇上窗口跑不见，Dock栏到处跑的情况，请打开“远程时关闭除虚拟屏之外的所有屏幕”功能。",
     ]
@@ -539,7 +539,7 @@ final class SettingsWindowController {
     var currentWindow: NSWindow? { window }
     var openPermissions: (() -> Void)?
     var openTour: (() -> Void)?
-    var onConfigChanged: (() -> Void)?
+    var onConfigChanged: ((AppConfig) -> Void)?
     var setDisablePhysical: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
@@ -559,6 +559,7 @@ final class SettingsWindowController {
         let model = SettingsModel()
         model.expanded = (pane == .fallback && !model.fallbackAvailable) ? nil : pane
         model.onConfigChanged = onConfigChanged
+        model.devices.load()
         model.setDisablePhysical = setDisablePhysical
         model.setPaused = setPaused
         model.restorePhysical = restorePhysical
