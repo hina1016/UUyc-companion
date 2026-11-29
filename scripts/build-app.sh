@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.1.7}"
+VERSION="${VERSION:-1.1.8}"
 # macOS 标准版本字段使用纯数字，标签可另带发布标识。
 RELEASE_VERSION="${RELEASE_VERSION:-${VERSION}}"
 if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ||

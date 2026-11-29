@@ -16,6 +16,41 @@ private func runLoopMode<Mode: RawRepresentable>(_ name: CFString, as type: Mode
 }
 
 @main struct MonitorTests {
+    static func checkIdleEvidence() {
+        var time = Date()
+        var trusted = true
+        var overlay = false
+        let lock = NSLock()
+        var hasTable = false
+        let monitor = UUMonitor(trusted: { trusted }, readControllers: { sample in
+            lock.lock(); defer { lock.unlock() }
+            if hasTable { sample?.record(.table) }
+            return []
+        }, hasOverlay: { overlay }, now: { time })
+        func poll() {
+            monitor.tick()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        precondition(!monitor.hasConfirmedIdle)
+        poll()
+        precondition(!monitor.hasConfirmedIdle, "其他窗口返回空数组不能确认本机无人被控")
+        lock.lock(); hasTable = true; lock.unlock()
+        time.addTimeInterval(2.1)
+        poll()
+        precondition(monitor.hasConfirmedIdle)
+        overlay = true
+        precondition(!monitor.hasConfirmedIdle, "新出现的远控覆盖窗口立即使空表过时")
+        overlay = false
+        time.addTimeInterval(4.1)
+        precondition(!monitor.hasConfirmedIdle)
+        poll()
+        precondition(monitor.hasConfirmedIdle)
+        trusted = false
+        poll()
+        trusted = true
+        precondition(!monitor.hasConfirmedIdle, "权限恢复后需重新读取被控表格")
+    }
+
     static func checkReadFrequency() {
         var time = Date()
         var overlay = true
@@ -65,6 +100,7 @@ private func runLoopMode<Mode: RawRepresentable>(_ name: CFString, as type: Mode
     }
 
     static func main() {
+        checkIdleEvidence()
         checkReadFrequency()
         let lock = NSLock()
         var reads = 0

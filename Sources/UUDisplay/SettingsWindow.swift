@@ -32,6 +32,7 @@ final class SettingsModel: ObservableObject {
     var setDisablePhysical: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
+    var hasManagedDisplaysToRestore: (() -> Bool)?
     var openPermissions: (() -> Void)?
     var openTour: (() -> Void)?
     var beginAudioRecovery: (() -> Void)?
@@ -62,7 +63,7 @@ final class SettingsModel: ObservableObject {
         if let audioCaptureStatus { audioCapture = audioCaptureStatus() }
         let running = Watchdog.isRunning
         if running != watchdogRunning { watchdogRunning = running }
-        let off = PhysicalDisplays.pending != nil
+        let off = hasManagedDisplaysToRestore?() ?? (PhysicalDisplays.pending != nil)
         if off != physicalOff { physicalOff = off }
         let login = SMAppService.mainApp.status == .enabled
         if login != launchAtLogin { launchAtLogin = login }
@@ -361,7 +362,7 @@ struct FallbackPanel: View {
             }
 
             Card(icon: "keyboard", title: "快捷键人肉兜底", tag: "随时可用") {
-                Text("有人在本机前时、同时按下 **⌃ control + ⌥ option + ⌘ command + 9**，所有屏幕会立刻恢复，远程不受影响。")
+                Text("在 Mac 上同时按下 **⌃ control + ⌥ option + ⌘ command + 9**，即可开始恢复本次关闭的屏幕。远程连接会继续。")
                     .fixedSize(horizontal: false, vertical: true)
                 HotkeyKeysView()
                 Text("若没人在本机前，再次远程本机，点设置窗口的「立即恢复所有屏幕」，效果一样。")
@@ -369,7 +370,7 @@ struct FallbackPanel: View {
             }
 
             Card(icon: "shield.lefthalf.filled", title: "守护助手", tag: "可选") {
-                Text("打开后，守护助手会在后台每 5 秒检查所有屏幕。遇到下面任一情况，它会自动把屏幕点亮：")
+                Text("打开后，守护助手每 5 秒检查一次。遇到以下情况时，它会按记录尝试重新启用屏幕。")
                     .fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("• 本程序 崩溃或意外退出")
@@ -377,7 +378,7 @@ struct FallbackPanel: View {
                     Text("• 远程已经断开，但屏幕却没亮")
                 }
                 .font(.callout)
-                Text("守护助手若自身意外退出，会在 5 秒内恢复。")
+                Text("守护助手若意外退出，macOS 会尝试重新启动它。")
                     .font(.callout).foregroundStyle(.secondary)
 
                 Divider()
@@ -543,6 +544,7 @@ final class SettingsWindowController {
     var setDisablePhysical: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
+    var hasManagedDisplaysToRestore: (() -> Bool)?
     var beginAudioRecovery: (() -> Void)?
     var audioRecoveryStatus: (() -> AudioRecoveryStatus)?
     var audioCaptureStatus: (() -> AudioCaptureStatus)?
@@ -563,6 +565,7 @@ final class SettingsWindowController {
         model.setDisablePhysical = setDisablePhysical
         model.setPaused = setPaused
         model.restorePhysical = restorePhysical
+        model.hasManagedDisplaysToRestore = hasManagedDisplaysToRestore
         model.beginAudioRecovery = beginAudioRecovery
         model.audioRecoveryStatus = audioRecoveryStatus
         model.audioCaptureStatus = audioCaptureStatus

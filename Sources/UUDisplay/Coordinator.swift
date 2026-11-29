@@ -6,6 +6,8 @@ final class Coordinator {
     let monitor = UUMonitor()
     let display = DisplayManager()
     private let store: ConfigStore
+    private let offlineDisplayRecovery = OfflineDisplayRecovery()
+    private var disconnectGeneration = 0
     private let audioReconnect: AudioReconnectWindow
     private var reconnectControllerName: String?
     private var audioRecoveryError: String?
@@ -55,7 +57,7 @@ final class Coordinator {
 
     var audioRecoveryStatus: AudioRecoveryStatus {
         AudioRecoveryStatus(available: connected && !store.config.paused && physicalDisableAllowed
-                            && display.physicalOff && display.onlyVirtualDisplaysOnline && display.canRetainForReconnect && !audioReconnect.isArmed,
+                            && display.hasManagedDisplaysToRestore && display.onlyVirtualDisplaysOnline && display.canRetainForReconnect && !audioReconnect.isArmed,
                             remainingSeconds: audioReconnect.remainingSeconds,
                             waitingForReconnect: audioReconnect.waitingForReconnect,
                             confirmingReconnect: audioReconnect.waitingForReconnect && connected,
@@ -111,13 +113,27 @@ final class Coordinator {
         display.onChange = { [weak self] in
             guard let self else { return }
             if self.audioReconnect.isArmed,
-               self.display.wedged || !self.display.physicalOff || self.display.activeDisplayID != self.audioReconnect.lease?.displayID {
+               self.display.wedged || !self.display.hasManagedDisplaysToRestore || self.display.activeDisplayID != self.audioReconnect.lease?.displayID {
                 self.cancelAudioRecovery()
             }
             self.notifyChange()
         }
         display.canDisableForConnection = { [weak self] in self?.connected == true }
         display.shouldDisablePhysical = { [weak self] in self?.physicalDisableAllowed ?? false }
+        display.recoverOfflineDisplays = { [weak self] displays in
+            guard let self else { return }
+            let generation = self.disconnectGeneration
+            let disconnected = { [weak self] in
+                guard let self else { return false }
+                return self.disconnectGeneration == generation && !self.connected && !self.shuttingDown
+                    && !self.audioReconnect.isArmed && UUReader.isTrusted && (generation > 0 || self.monitor.hasConfirmedIdle)
+            }
+            guard disconnected() else { return }
+            self.offlineDisplayRecovery.request(displays, disconnectGeneration: generation, onInteraction: { [weak self] id in
+                guard disconnected() else { return }
+                self?.display.nativeRecoveryStarted(for: id)
+            }, whileDisconnected: disconnected)
+        }
         display.recoverIfNeeded()
         monitor.hasDisplayExceptions = store.config.hasDisplayExceptions
         monitor.onConnect = { [weak self] name in self?.handleConnect(observedName: name) }
@@ -152,7 +168,9 @@ final class Coordinator {
             return "剩余 \(audioReconnect.remainingSeconds) 秒 · \(instruction)"
         }
         if let audioRecoveryError { return "⚠️ \(audioRecoveryError)" }
-        guard connected else { return "等待其它设备连接中" }
+        guard connected else {
+            return display.hasManagedDisplaysToRestore ? "等待实体屏恢复桌面输出" : "等待其它设备连接中"
+        }
         let who = controllerName ?? "未知设备"
         if let c = display.current, display.isActive {
             let status = display.modeMatchesConfiguration ? "虚拟屏已匹配" : "虚拟屏目标"
@@ -216,13 +234,14 @@ final class Coordinator {
     }
 
     func handleDisconnect() {
+        disconnectGeneration += 1
         sessionStarted = false
         controllerReadTiming = nil
         audioRecoveryNotice = nil
         audioRecoveryOutcome = nil
         audioRecoveryError = nil
         stopNameLookup()
-        if !store.config.paused, physicalDisableAllowed, display.physicalOff, display.onlyVirtualDisplaysOnline, display.canRetainForReconnect,
+        if !store.config.paused, physicalDisableAllowed, display.hasManagedDisplaysToRestore, display.onlyVirtualDisplaysOnline, display.canRetainForReconnect,
            audioReconnect.holdOnDisconnect(displayID: display.activeDisplayID) {
             Log.info("声音恢复：远程已断开，暂时保留同一虚拟屏等待重连")
         } else {
@@ -252,7 +271,7 @@ final class Coordinator {
         Log.info("控制端：\(name)")
         let cfg = store.config.resolvedDevice(named: name)
         if audioReconnect.isArmed {
-            if let cfg, display.matches(cfg), display.canRetainForReconnect, display.physicalOff, display.onlyVirtualDisplaysOnline,
+            if let cfg, display.matches(cfg), display.canRetainForReconnect, display.hasManagedDisplaysToRestore, display.onlyVirtualDisplaysOnline,
                audioReconnect.lease?.displayID == display.activeDisplayID, audioReconnect.remainingSeconds > 0 {
                 if audioReconnect.completeReconnect(displayID: display.activeDisplayID) {
                     audioRecoveryNotice = "第 3 步：已重新连接，请播放一段音频，确认远程声音是否恢复。"

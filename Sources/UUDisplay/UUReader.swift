@@ -103,20 +103,24 @@ enum UUReader {
         return result.enumerated().sorted { (ys[$0.element.name] ?? 0, $0.offset) < (ys[$1.element.name] ?? 0, $1.offset) }.map(\.element)
     }
 
-    /// 优先读已确认的被控表格。旧版或过渡界面仍按原先序顺序检查所有窗口中的行。
+    /// 已定位的「本机被控中」表格就是会话来源，包括空表。设备列表也可能出现「远程控制」。
     static func readControllers(sample: ControllerReadSample? = nil) -> [String]? {
         let wins = windows()
         guard !wins.isEmpty else { return nil }
         sample?.record(.window)
-        for win in wins {
-            guard let table = controlledTable(in: win) else { continue }
-            sample?.record(.table)
-            if wins.count == 1, let rows = attr(table, kAXRowsAttribute) as? [AXUIElement], rows.count == 1 {
-                let names = controllerNames(in: rows, sample: sample)
-                if !names.isEmpty { return names }
-            }
+        let tables = wins.compactMap(controlledTable(in:))
+        guard !tables.isEmpty else {
+            return controllerNames(in: wins, excludingDeviceList: true, sample: sample)
         }
-        return controllerNames(in: wins, sample: sample)
+        sample?.record(.table)
+        let roots = tables.flatMap { table -> [AXUIElement] in
+            guard let rows = attr(table, kAXRowsAttribute) as? [AXUIElement] else { return [table] }
+            if rows.count <= 1 { return rows }
+            // 多行时沿用界面树的顺序；部分版本只通过 AXRows 暴露行。
+            let tableChildren = children(table)
+            return tableChildren.isEmpty ? rows : tableChildren
+        }
+        return controllerNames(in: roots, excludingDeviceList: false, sample: sample)
     }
 
     private static func controlledTable(in window: AXUIElement) -> AXUIElement? {
@@ -136,11 +140,11 @@ enum UUReader {
 
     private static let nodeAttributes = [kAXRoleAttribute, kAXChildrenAttribute, kAXValueAttribute] as CFArray
 
-    private static func controllerNames(in roots: [AXUIElement], sample: ControllerReadSample?) -> [String] {
-        var rows: [(depth: Int, started: TimeInterval, texts: [String])] = []
+    private static func controllerNames(in roots: [AXUIElement], excludingDeviceList: Bool, sample: ControllerReadSample?) -> [String] {
+        var rows: [(table: AXUIElement?, depth: Int, started: TimeInterval, texts: [String])] = []
         var activeRows: [Int] = []
         var path = Set<AXUIElement>()
-        func visit(_ element: AXUIElement, depth: Int) {
+        func visit(_ element: AXUIElement, table: AXUIElement?, depth: Int) {
             // 查找行从窗口限深；已找到的行从行根重新限深，以兼容旧版深嵌套结构。
             let inRowRange = activeRows.last.map { depth - rows[$0].depth < 25 } ?? false
             guard depth < 25 || inRowRange, path.insert(element).inserted else { return }
@@ -160,22 +164,28 @@ enum UUReader {
                 children = Self.children(element)
                 text = nodeRole == kAXStaticTextRole && !activeRows.isEmpty ? value(element) : nil
             }
+            let enclosingTable = nodeRole == kAXTableRole ? element : table
             let beginsRow = nodeRole == kAXRowRole && depth < 25
             if beginsRow {
                 activeRows.append(rows.count)
-                rows.append((depth, ProcessInfo.processInfo.systemUptime, []))
+                rows.append((enclosingTable, depth, ProcessInfo.processInfo.systemUptime, []))
             }
             if nodeRole == kAXStaticTextRole, let text {
                 for index in activeRows where depth - rows[index].depth < 25 {
                     rows[index].texts.append(text)
                 }
             }
-            for child in children { visit(child, depth: depth + 1) }
+            for child in children { visit(child, table: enclosingTable, depth: depth + 1) }
             if beginsRow { activeRows.removeLast() }
         }
-        for root in roots { visit(root, depth: 0) }
+        for root in roots { visit(root, table: nil, depth: 0) }
+        // 旧界面的设备列表可通过「本机」标记识别。整张设备表里的操作都不能证明入站连接。
+        let deviceTables = Set(rows.compactMap { row in
+            excludingDeviceList && row.texts.contains("本机") ? row.table : nil
+        })
         var names: [String] = []
         for row in rows where row.texts.contains("远程控制") {
+            if excludingDeviceList, row.texts.contains("本机") || row.table.map(deviceTables.contains) == true { continue }
             sample?.record(.remoteControlRow)
             if let name = row.texts.first(where: { $0 != "远程控制" && !$0.hasPrefix("连接时长") && !$0.isEmpty }),
                !names.contains(name) {

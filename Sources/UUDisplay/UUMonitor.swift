@@ -19,6 +19,7 @@ final class UUMonitor {
     private var nameReadHandler: NameReadHandler?
     private var controllers: [String]?
     private var controllersReadAt = Date.distantPast
+    private var confirmedEmptyTableAt = Date.distantPast
     private var lastReadStarted = Date.distantPast
     private var lastTrusted: Bool?
 
@@ -26,6 +27,12 @@ final class UUMonitor {
     private let readControllers: (ControllerReadSample?) -> [String]?
     private let hasOverlay: () -> Bool
     private let now: () -> Date
+
+    /// 启动时尚未经历断开事件，只有新鲜的空被控表格才能确认可以操作系统选择器。
+    var hasConfirmedIdle: Bool {
+        let age = now().timeIntervalSince(confirmedEmptyTableAt)
+        return !connected && (0...4).contains(age) && trusted() && !hasOverlay()
+    }
 
     init(trusted: @escaping () -> Bool = { UUReader.isTrusted },
          readControllers: @escaping (ControllerReadSample?) -> [String]? = { UUReader.readControllers(sample: $0) },
@@ -65,6 +72,7 @@ final class UUMonitor {
         let previousTrust = lastTrusted
         lastTrusted = authorized
         if !authorized {
+            confirmedEmptyTableAt = .distantPast
             if previousTrust == true {
                 sessionGeneration += 1
                 lastReadStarted = .distantPast
@@ -95,9 +103,10 @@ final class UUMonitor {
         let generation = sessionGeneration
         let lookup = lookupGeneration
         let requested = nameReadHandler != nil
+        let observeTable = requested || !connected
         let read = readControllers
         readerQueue.async(qos: requested ? .userInitiated : .utility) { [weak self] in
-            let sample = requested ? ControllerReadSample() : nil
+            let sample = observeTable ? ControllerReadSample() : nil
             let controllers = read(sample)
             let ended = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
@@ -108,10 +117,12 @@ final class UUMonitor {
                 self.controllersReadAt = self.now()
                 let fresh = self.controllersReadAt.timeIntervalSince(started) <= 2
                 self.controllers = fresh ? controllers : nil
+                let emptyTable = self.controllers?.isEmpty == true && sample?.stages.contains(where: { $0.0 == .table }) == true
+                self.confirmedEmptyTableAt = emptyTable ? self.controllersReadAt : .distantPast
                 if self.controllers?.first != nil || self.connected {
                     self.apply(overlay: self.hasOverlay(), controllers: self.controllers)
                 }
-                if generation == self.sessionGeneration, lookup == self.lookupGeneration, let sample {
+                if requested, generation == self.sessionGeneration, lookup == self.lookupGeneration, let sample {
                     // 整窗扫描可能很慢。当前会话刚读过的目标行仍可用于确认；缓存绝不放宽。
                     let delivered = ProcessInfo.processInfo.systemUptime
                     let rowIsFresh = sample.nameRowStarted.map { delivered - $0 <= 2 } ?? false
@@ -128,6 +139,7 @@ final class UUMonitor {
     private func apply(overlay: Bool, controllers: [String]?) {
         switch session.update(overlay: overlay, controllers: controllers, now: now()) {
         case .connected:
+            confirmedEmptyTableAt = .distantPast
             connected = true
             Log.info("检测到 UU 连入（覆盖窗口或被控设备表格）")
             onConnect?(controllers?.first)

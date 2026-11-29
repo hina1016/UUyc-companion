@@ -3,6 +3,15 @@ import AVFoundation
 
 // 编译实际 Coordinator 与重连状态机，替代 UU、显示器和用户配置，避免访问真实服务。
 enum PhysicalDisplays { static var available = true }
+final class OfflineDisplayRecovery {
+    static var interaction: ((UInt32) -> Void)?
+    static var whileDisconnected: (() -> Bool)?
+    func request(_ ids: [UInt32], disconnectGeneration: Int, onInteraction: @escaping (UInt32) -> Void,
+                 whileDisconnected: @escaping () -> Bool) {
+        Self.interaction = onInteraction
+        Self.whileDisconnected = whileDisconnected
+    }
+}
 enum Log {
     static var timings: [String] = []
     static func info(_ message: String) {
@@ -36,6 +45,7 @@ enum UUReader {
 }
 final class UUMonitor {
     var connected = false
+    var hasConfirmedIdle = false
     var onConnect: ((String?) -> Void)?
     var onDisconnect: (() -> Void)?
     var onTrustChange: ((Bool) -> Void)?
@@ -52,6 +62,9 @@ final class UUMonitor {
 }
 final class DisplayManager {
     var onChange: (() -> Void)?
+    var recoverOfflineDisplays: ([UInt32]) -> Void = { _ in }
+    var nativeRecoveryTargets: [UInt32] = []
+    func nativeRecoveryStarted(for id: UInt32) { nativeRecoveryTargets.append(id) }
     var canDisableForConnection: () -> Bool = { true }
     var shouldDisablePhysical: () -> Bool = { false }
     var queued: DeviceConfig?
@@ -59,6 +72,8 @@ final class DisplayManager {
     var current: DeviceConfig?
     var activeDisplayID: UInt32?
     var physicalOff = false
+    var displacedOutputs = false
+    var hasManagedDisplaysToRestore: Bool { physicalOff || displacedOutputs }
     var wedged = false
     var recoveryNeedsRestart = false
     var isSettled = true
@@ -67,7 +82,7 @@ final class DisplayManager {
     var isActive: Bool { current != nil }
     var modeMatchesConfiguration: Bool { isActive }
     var canRetainForReconnect: Bool { isActive && isSettled && !wedged }
-    var onlyVirtualDisplaysOnline: Bool { isActive && physicalOff }
+    var onlyVirtualDisplaysOnline: Bool { isActive && hasManagedDisplaysToRestore }
     func recoverIfNeeded() {}
     func matches(_ cfg: DeviceConfig) -> Bool {
         current?.width == cfg.width && current?.height == cfg.height && current?.hiDPI == cfg.hiDPI
@@ -204,6 +219,46 @@ private final class Fixture {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
+        // 进程重启后，仍应能恢复上一轮留下的多块屏。须先取得本轮已无入站连接的证据。
+        let restarted = Coordinator(store: ConfigStore(directory: root))
+        restarted.start()
+        restarted.display.recoverOfflineDisplays([41, 87])
+        precondition(OfflineDisplayRecovery.whileDisconnected?() != true)
+        restarted.monitor.hasConfirmedIdle = true
+        restarted.display.recoverOfflineDisplays([41, 87])
+        precondition(OfflineDisplayRecovery.whileDisconnected?() == true, "重启后读到空的被控表格仍未获准恢复原屏")
+        let startupRecovery = OfflineDisplayRecovery.whileDisconnected
+        restarted.monitor.connected = true
+        precondition(startupRecovery?() == false)
+        restarted.monitor.connected = false
+        restarted.handleDisconnect()
+        precondition(startupRecovery?() == false)
+        OfflineDisplayRecovery.interaction = nil
+        OfflineDisplayRecovery.whileDisconnected = nil
+
+        // 选择器的异步通知只能延长发起它的普通断开；重连和下一次断开都会使旧通知失效。
+        let handoff = try Fixture(directory: root)
+        handoff.disconnect()
+        handoff.coordinator.display.recoverOfflineDisplays([5])
+        guard let firstInteraction = OfflineDisplayRecovery.interaction else { preconditionFailure("应安装原生恢复回调") }
+        firstInteraction(5)
+        handoff.connect("iPad")
+        firstInteraction(5)
+        handoff.disconnect()
+        firstInteraction(5)
+        precondition(handoff.coordinator.display.nativeRecoveryTargets == [5])
+        handoff.coordinator.display.recoverOfflineDisplays([5])
+        OfflineDisplayRecovery.interaction?(5)
+        precondition(handoff.coordinator.display.nativeRecoveryTargets == [5, 5])
+        OfflineDisplayRecovery.interaction = nil
+
+        let displaced = try Fixture(directory: root)
+        displaced.coordinator.display.physicalOff = false
+        displaced.coordinator.display.displacedOutputs = true
+        precondition(displaced.coordinator.audioRecoveryStatus.available, "建虚拟屏时已离线的实体屏也属于这次独占")
+        displaced.disconnect()
+        precondition(displaced.coordinator.statusText.contains("恢复"), "还有待恢复的屏时不应显示待机")
+
         // 解码内置音频但不播放到真实设备；测试播放与连接/恢复状态相互独立。
         let tone = AudioTestTone.waveData()
         let decoded = try AVAudioPlayer(data: tone, fileTypeHint: AVFileType.wav.rawValue)
@@ -278,7 +333,9 @@ private final class Fixture {
         let guideWindow = AudioReconnectWindow(url: guideMarker, pid: 123, now: { guideClock.uptime },
             schedule: { delay, work in guideClock.tasks.append((guideClock.uptime + delay, work)) })
         let guideCapture = AudioCaptureMonitor()
-        let guideCoordinator = Coordinator(audioReconnect: guideWindow, audioCapture: guideCapture)
+        let guideStore = ConfigStore(directory: root)
+        guideStore.config.disablePhysical = true
+        let guideCoordinator = Coordinator(store: guideStore, audioReconnect: guideWindow, audioCapture: guideCapture)
         var guideModel: AudioRecoveryGuideModel?
         guideCoordinator.onShowAudioRecovery = {
             if guideModel == nil {
@@ -312,7 +369,7 @@ private final class Fixture {
         guideModel?.stopRecovery()
         precondition(!guideWindow.isArmed && guideModel?.recovery.outcome == .cancelled)
         guideCoordinator.shutdown {}
-        let changedDuringGuide = Coordinator(audioReconnect: guideWindow)
+        let changedDuringGuide = Coordinator(store: guideStore, audioReconnect: guideWindow)
         changedDuringGuide.start()
         changedDuringGuide.simulatedName = "iPad"
         changedDuringGuide.handleConnect()

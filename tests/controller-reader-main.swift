@@ -55,11 +55,29 @@ private func node(_ role: String, _ children: [AXUIElement] = [], text: String? 
         nodes[table]?[kAXChildrenAttribute] = [otherRow, row, otherRow] as NSArray
         precondition(UUReader.readControllers() == ["控制端乙", "控制端甲"])
         nodes[table]?[kAXRowsAttribute] = nil
-        let otherWindow = node(kAXWindowRole, [row])
+        // UU 的设备侧栏也有「远程控制」和计时。在另一个窗口打开时，它不能成为入站会话来源。
+        let action = node(kAXStaticTextRole, text: "远程控制")
+        let localRow = node(kAXRowRole, [node(kAXStaticTextRole, text: "登记设备甲"), action,
+                                        node(kAXStaticTextRole, text: "本机"), node(kAXStaticTextRole, text: "连接时长 00:03")])
+        let deviceRow = node(kAXRowRole, [node(kAXStaticTextRole, text: "登记设备乙"), action])
+        let deviceTable = node(kAXTableRole, [deviceRow, localRow])
+        let otherWindow = node(kAXWindowRole, [node(kAXSplitGroupRole, [node(kAXScrollAreaRole, [deviceTable])])])
         nodes[app]?[kAXWindowsAttribute] = [otherWindow, window] as NSArray
+        visited = []
         let multiple = ControllerReadSample()
-        precondition(UUReader.readControllers(sample: multiple) == ["控制端甲", "控制端乙"])
+        let connected = UUReader.readControllers(sample: multiple)
+        precondition(connected == ["控制端乙", "控制端甲"] && !visited.contains(localRow))
         precondition(multiple.stages.contains { $0.0 == .table })
+        var session = UUConnectionState()
+        let start = Date(timeIntervalSince1970: 100)
+        precondition(session.update(overlay: false, controllers: connected, now: start) == .connected)
+        nodes[table]?[kAXRowsAttribute] = [] as NSArray
+        nodes[table]?[kAXChildrenAttribute] = [] as NSArray
+        let disconnected = UUReader.readControllers()
+        precondition(disconnected == [], "被控表格已空，其他窗口的设备行不能维持连接")
+        precondition(session.update(overlay: false, controllers: disconnected, now: start.addingTimeInterval(2)) == .disconnected)
+        nodes[app]?[kAXWindowsAttribute] = [otherWindow] as NSArray
+        precondition(UUReader.readControllers() == [], "被控窗口关闭后，侧栏不能单独触发连入")
 
         var nested = row
         for _ in 0..<23 { nested = node(kAXGroupRole, [nested]) }
@@ -69,6 +87,6 @@ private func node(_ role: String, _ children: [AXUIElement] = [], text: String? 
         let unmarked = node(kAXRowRole, [node(kAXStaticTextRole, text: "无标记")])
         nodes[window]?[kAXChildrenAttribute] = [unmarked] as NSArray
         precondition(UUReader.readControllers() == [])
-        print("PASS: scoped single-row lookup skips sidebar, multi-row order, multi-window timing, nested rows, cycles, no-window and marker guards")
+        print("PASS: scoped controller lookup, multi-window disconnect with device sidebar, legacy rows, cycles and marker guards")
     }
 }

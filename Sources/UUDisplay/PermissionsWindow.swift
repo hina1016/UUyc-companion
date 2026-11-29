@@ -114,8 +114,8 @@ struct PermissionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("允许 UU远程伴侣 读取设备名称").font(.title2.bold())
-                Text("远程开始时，才能认出是哪台设备，并准备对应分辨率的虚拟屏。")
+                Text("允许 UU远程伴侣 使用辅助功能").font(.title2.bold())
+                Text("连接时识别控制设备，断开时协助有线屏恢复桌面。")
                     .foregroundStyle(.secondary)
             }
 
@@ -127,7 +127,7 @@ struct PermissionsView: View {
                 title: Text(PermissionFlowResources.localizedString(
                     for: PermissionFlowResources.accessibilityName(), localeIdentifier: "zh-Hans")),
                 tag: "必需",
-                detail: "用来读取 UU远程 里显示的设备名称，不会读取你的其他内容。",
+                detail: "伴侣会读取 UU远程 的设备名称和被控状态。若有线屏等待选择内容，伴侣会通过控制中心或系统设置为它选回「扩展显示器」。",
                 ok: model.axGranted,
                 okText: "已授权",
                 pendingText: "未授权",

@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) }
         settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) }
         settings.restorePhysical = { [weak self] in self?.coordinator.restorePhysical() }
+        settings.hasManagedDisplaysToRestore = { [weak self] in self?.coordinator.display.hasManagedDisplaysToRestore ?? false }
         settings.beginAudioRecovery = { [weak self] in self?.coordinator.requestAudioRecovery() }
         settings.audioRecoveryStatus = { [weak self] in self?.coordinator.audioRecoveryStatus ?? AudioRecoveryStatus() }
         settings.audioCaptureStatus = { [weak self] in self?.coordinator.audioCaptureStatus ?? AudioCaptureStatus() }
@@ -117,8 +118,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // 渲染检查不覆盖正在运行实例的心跳，也不注册其全局恢复快捷键。
-        Heartbeat.beat(Heartbeat.appURL)
-        let heartbeat = Timer(timeInterval: 1, repeats: true) { _ in Heartbeat.beat(Heartbeat.appURL) }
+        Heartbeat.beatApp(connected: coordinator.connected)
+        let heartbeat = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated { Heartbeat.beatApp(connected: self.coordinator.connected) }
+        }
         heartbeatTimer = heartbeat
         // 阅读操作指引或打开菜单时仍保持心跳，避免守护助手误判主程序卡住。
         RunLoop.main.add(heartbeat, forMode: .common)
@@ -180,7 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 退出前异步收尾（恢复物理屏、移除虚拟屏、还原布局）。
     /// 注意：.terminateLater 期间主队列的延时任务不会执行，收尾会卡住；
-    /// 所以先取消本次退出，收尾完成后再真正退出（最多等 8 秒，残留由看门狗兜底）。
+    /// 先取消本次退出，等收尾完成；超时预算包含实体屏唤醒、虚拟屏撤销和布局还原。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminating { return .terminateNow }
         terminating = true
@@ -192,7 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
         }
         coordinator.shutdown(completion: finish)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: finish)
+        DispatchQueue.main.asyncAfter(deadline: .now() + DisplayManager.releaseWaitLimit + 8) { finish() }
         return .terminateCancel
     }
 

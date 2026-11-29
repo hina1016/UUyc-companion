@@ -1,10 +1,29 @@
 // 固定身份槽位：先持久化再使用；对象撤销后须确认显示器离线，才允许复用。
+import CoreGraphics
 import Foundation
 
 final class VirtualDisplayIdentityPool {
     static let vendorID: UInt32 = 0x5555
     static let productID: UInt32 = 0x0001
     static let serials: [UInt32] = [0x5555_0001, 0x5555_0002]
+
+    static func isCompanionDisplay(_ id: CGDirectDisplayID) -> Bool {
+        id != kCGNullDirectDisplay && id != .max && CGDisplayVendorNumber(id) == vendorID
+            && CGDisplayModelNumber(id) == productID && serials.contains(CGDisplaySerialNumber(id))
+    }
+
+    /// 无真实输出时，WindowServer 会为桌面分配 unkn/virt 占位屏。无效 ID 查询可返回 UInt32.max。
+    static func isPhysicalCandidate(_ id: CGDirectDisplayID) -> Bool {
+        guard id != kCGNullDirectDisplay, id != .max else { return false }
+        let vendor = CGDisplayVendorNumber(id), model = CGDisplayModelNumber(id)
+        guard vendor != .max, model != .max, !(vendor == 0x756e6b6e && model == 0x76697274) else { return false }
+        if vendor == vendorID && model == productID {
+            let serial = CGDisplaySerialNumber(id)
+            // 槽位尚不能读回时保留现有屏，等下次核实；别家显示器可使用同一厂商代码。
+            return serial != 0 && serial != .max && !serials.contains(serial)
+        }
+        return true
+    }
 
     private struct Registry: Codable {
         let version: Int
