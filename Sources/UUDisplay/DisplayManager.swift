@@ -134,8 +134,7 @@ final class DisplayManager {
         return a.width == b.width && a.height == b.height && a.hiDPI == b.hiDPI
     }
 
-    /// 已是同规格虚拟屏则不动
-    func matches(_ cfg: DeviceConfig) -> Bool { DisplayManager.same(desired, cfg) && vd != nil }
+    func matches(_ cfg: DeviceConfig) -> Bool { vd != nil && Self.same(current, cfg) && Self.same(desired, cfg) }
 
     // MARK: - 对外接口：只改目标状态
 
@@ -146,14 +145,15 @@ final class DisplayManager {
             modeCheck = nil
         }
         desired = cfg
+        if Self.same(current, cfg) { current = cfg }
         kick()
     }
 
-    func remove(completion: (() -> Void)? = nil) {
+    func remove(endingSession: Bool = true, completion: (() -> Void)? = nil) {
         desired = nil
         modeCheck = nil
         failedCfg = nil
-        physicalOverride = false
+        if endingSession { physicalOverride = false }
         expectsPhysicalRecord = false
         disableAttempts.removeAll()
         nextPhysicalRestoreAt = .distantPast
@@ -319,7 +319,16 @@ final class DisplayManager {
         vd = retiring.popLast()
         current = retiringConfig
         retiringConfig = nil
-        mainSet = vd != nil
+        mainSet = false
+        if let id = vd?.displayID, let current {
+            mainSet = CGMainDisplayID() == id && VirtualDesktopMode.matches(id, current)
+        }
+        if !mainSet && physicalOff {
+            // 退回的旧屏无法确认仍为可用主屏，先恢复实体输出，再回收失败对象。
+            physicalOverride = true
+            expectsPhysicalRecord = false
+        }
+        waitOnlineTries = 0
     }
 
     private func step() {
@@ -412,7 +421,12 @@ final class DisplayManager {
         }
 
         // 先完成已经开始的切换，避免连续配置变更累积第三块虚拟屏。
-        if !mainSet, let id = vd?.displayID, let createdConfig = current {
+        // 默认屏尚未提交布局时已认出例外，实体主屏仍可用，直接为新目标建屏。
+        let primary = CGMainDisplayID()
+        let supersededBeforeLayout = !mainSet && !verifyingInitialMode && retiring.isEmpty
+            && !Self.same(current, want) && online.contains(primary)
+            && !Self.isVirtual(primary) && PhysicalDisplays.canPresent(primary)
+        if !mainSet, !supersededBeforeLayout, let id = vd?.displayID, let createdConfig = current {
             guard online.contains(id) else {
                 waitOnlineTries += 1
                 if waitOnlineTries > 20 {
@@ -478,17 +492,23 @@ final class DisplayManager {
 
         // 目标变化时先预留空闲身份；失败和槽位不足都保留现有屏幕。
         if (vd == nil || !DisplayManager.same(current, want)), !DisplayManager.same(failedCfg, want) {
+            let reservation: UInt32?
             do {
-                if identities == nil { identities = try VirtualDisplayIdentityPool(url: identityURL) }
+                reservation = try reserveIdentity(online: onlineIDs)
             } catch {
                 Log.info("❌ 无法读取或保存虚拟屏身份记录，停止建屏：\(error)")
                 failedCfg = want
                 return
             }
-            let occupied = Set(onlineIDs.filter {
-                CGDisplayVendorNumber($0) == Self.vendorID && CGDisplayModelNumber($0) == VirtualDisplayIdentityPool.productID
-            }.map { CGDisplaySerialNumber($0) })
-            guard let serial = identities?.reserve(occupiedSerials: occupied) else {
+            guard let serial = reservation else {
+                if supersededBeforeLayout, let unused = vd {
+                    // 实体主屏仍在输出。安全回收尚未设主的默认屏，让例外复用它的身份槽。
+                    broken.append(unused)
+                    vd = nil
+                    current = nil
+                    busy = true
+                    return finish(settle: 0.25)
+                }
                 if !waitingForSlot {
                     Log.info("等待虚拟屏身份槽位释放；不会生成新的随机身份")
                     waitingForSlot = true
@@ -498,7 +518,10 @@ final class DisplayManager {
             }
             waitingForSlot = false
             busy = true
-            if !createDisplay(want, serial: serial) { failedCfg = want }
+            if let display = createDisplay(want.preset, serial: serial) {
+                adopt(display, for: want)
+                Log.info("✅ 已创建虚拟屏 #\(display.displayID) serial=\(serial) \(want.name) \(want.sizeLabel)")
+            } else { failedCfg = want }
             return finish(settle: 1.0)
         }
 
@@ -606,7 +629,15 @@ final class DisplayManager {
         return result
     }
 
-    private func createDisplay(_ cfg: DeviceConfig, serial: UInt32) -> Bool {
+    private func reserveIdentity(online: [CGDirectDisplayID]) throws -> UInt32? {
+        if identities == nil { identities = try VirtualDisplayIdentityPool(url: identityURL) }
+        let occupied = Set(online.filter {
+            CGDisplayVendorNumber($0) == Self.vendorID && CGDisplayModelNumber($0) == VirtualDisplayIdentityPool.productID
+        }.map { CGDisplaySerialNumber($0) })
+        return identities?.reserve(occupiedSerials: occupied)
+    }
+
+    private func createDisplay(_ cfg: DisplayPreset, serial: UInt32) -> CGVirtualDisplay? {
         let w = cfg.width, h = cfg.height
         let desc = CGVirtualDisplayDescriptor()
         desc.name = "UUyc companion"  // 身份和名称都复用，不随连接设备变化
@@ -622,7 +653,7 @@ final class DisplayManager {
         guard let display = created else {
             identities?.cancelReservation(serial)
             Log.info("❌ 创建虚拟屏失败（serial=\(serial)，CGVirtualDisplay 返回 nil），保留现有屏幕")
-            return false
+            return nil
         }
         displaySerials[display.displayID] = serial
         bornAt[display.displayID] = now()
@@ -630,22 +661,24 @@ final class DisplayManager {
         settings.hiDPI = cfg.hiDPI
         guard let mode = CGVirtualDisplayMode(width: UInt(cfg.desktopWidth), height: UInt(cfg.desktopHeight), refreshRate: 60) else {
             broken.append(display)
-            return false
+            return nil
         }
         settings.modes = [mode]
         guard autoreleasepool(invoking: { display.apply(settings) }) else {
             Log.info("❌ 虚拟屏 applySettings 失败，稳定后释放")
             broken.append(display)
-            return false
+            return nil
         }
+        return display
+    }
+
+    private func adopt(_ display: CGVirtualDisplay, for cfg: DeviceConfig) {
         if let old = vd { retiring.append(old); retiringConfig = current }
         vd = display
         current = cfg
         mainSet = false
         verifyingInitialMode = false
         waitOnlineTries = 0
-        Log.info("✅ 已创建虚拟屏 #\(display.displayID) serial=\(serial) \(cfg.name) \(cfg.sizeLabel)")
-        return true
     }
 
     private func release(_ displays: inout [CGVirtualDisplay]) {

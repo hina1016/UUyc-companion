@@ -3,7 +3,12 @@ import AVFoundation
 
 // 编译实际 Coordinator 与重连状态机，替代 UU、显示器和用户配置，避免访问真实服务。
 enum PhysicalDisplays { static var available = true }
-enum Log { static func info(_ message: String) {} }
+enum Log {
+    static var timings: [String] = []
+    static func info(_ message: String) {
+        if message.hasPrefix("UU 识别计时") { timings.append(message) }
+    }
+}
 final class AudioCaptureMonitor {
     var status = AudioCaptureStatus()
     var onChange: (() -> Void)?
@@ -16,14 +21,34 @@ final class AudioCaptureMonitor {
 enum UUReader {
     static var isTrusted = true
     static var names: [String]?
-    static func readControllers() -> [String]? { names }
+    static var tableVisible = false
+    static func readControllers(sample: ControllerReadSample) -> [String]? {
+        guard let names else { return nil }
+        sample.record(.window)
+        if tableVisible || !names.isEmpty { sample.record(.table) }
+        if !names.isEmpty {
+            sample.record(.remoteControlRow)
+            sample.record(.name)
+        }
+        return names
+    }
     static func showMainWindow() {}
 }
 final class UUMonitor {
     var connected = false
-    var onConnect: (() -> Void)?
+    var onConnect: ((String?) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onTrustChange: ((Bool) -> Void)?
+    var hasDisplayExceptions = false
     func start() {}
+    private var readHandler: ((ControllerReadSample, TimeInterval, [String]?, Bool) -> Void)?
+    func requestNameReads(_ handler: @escaping (ControllerReadSample, TimeInterval, [String]?, Bool) -> Void) { readHandler = handler }
+    func cancelNameReads() { readHandler = nil }
+    func finishRead(fresh: Bool = true) {
+        let sample = ControllerReadSample()
+        let names = UUReader.readControllers(sample: sample)
+        readHandler?(sample, ProcessInfo.processInfo.systemUptime, fresh ? names : nil, fresh)
+    }
 }
 final class DisplayManager {
     var onChange: (() -> Void)?
@@ -49,13 +74,14 @@ final class DisplayManager {
     }
     func create(_ cfg: DeviceConfig) {
         if deferCreation { queued = cfg; return }
+        if matches(cfg) { current = cfg; return }
         creations += 1
         current = cfg
         activeDisplayID = UInt32(creations)
         physicalOff = shouldDisablePhysical()
         onChange?()
     }
-    func remove(completion: (() -> Void)? = nil) {
+    func remove(endingSession: Bool = true, completion: (() -> Void)? = nil) {
         removals += 1
         queued = nil
         current = nil
@@ -115,7 +141,7 @@ private final class Fixture {
             DeviceConfig(name: "computer", kind: .computer, width: 0, height: 0)
         ], disablePhysical: true)
         UUReader.names = nil
-        coordinator = Coordinator(store: store, audioReconnect: window)
+        coordinator = Coordinator(store: store, audioReconnect: window, now: { Date(timeIntervalSince1970: clock.uptime) })
         coordinator.start()
         connect("iPad")
     }
@@ -137,7 +163,43 @@ private final class Fixture {
 }
 
 @main struct AudioRecoveryTests {
+    static func checkControllerReadTiming() {
+        var now: TimeInterval = 100
+        let timing = ControllerReadTiming(uptime: { now })
+        Log.timings = []
+        now = 101
+        timing.beginRead() // 窗口还没打开，这两秒只进入无名读取的总计。
+        now = 103
+        timing.endRead()
+        now = 105
+        timing.beginRead()
+        now = 106
+        timing.record(.window)
+        now = 107.5
+        timing.record(.remoteControlRow) // 这一轮有行标记，仍无名称。
+        precondition(Log.timings.last?.contains("已完成的无名读取 1 次，累计 2.000 秒") == true)
+        precondition(Log.timings.last?.contains("窗口可读后 1.500 秒（读取 1.500 秒，读取外间隔 0.000 秒）") == true)
+        now = 108
+        timing.endRead()
+        now = 112
+        let timeout = timing.timeoutSummary()
+        precondition(timeout.contains("无名读取 2 次，累计 5.000 秒") && timeout.contains("读取 2.000 秒，读取外间隔 4.000 秒"))
+        now = 114
+        timing.beginRead()
+        now = 116
+        timing.record(.remoteControlRow)
+        timing.record(.name)
+        precondition(Log.timings.count == 3)
+        precondition(Log.timings.last?.contains("无名读取 2 次，累计 5.000 秒") == true)
+        precondition(Log.timings.last?.contains("窗口可读后 10.000 秒（读取 4.000 秒，读取外间隔 6.000 秒）") == true)
+        now = 117
+        timing.endRead()
+        precondition(timing.timeoutSummary().isEmpty)
+        Log.timings = []
+    }
+
     static func main() throws {
+        checkControllerReadTiming()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -317,8 +379,15 @@ private final class Fixture {
         UUReader.names = ["unknown"]
         unknown.coordinator.monitor.connected = true
         unknown.coordinator.handleConnect()
-        precondition(!unknown.window.isArmed && !unknown.coordinator.display.isActive)
+        unknown.coordinator.monitor.finishRead()
+        precondition(!unknown.window.isArmed && unknown.coordinator.display.current?.preset == unknown.store.config.defaultDisplayPreset)
         UUReader.names = nil
+
+        let revoked = try Fixture(directory: root)
+        revoked.arm()
+        revoked.disconnect()
+        revoked.coordinator.monitor.onTrustChange?(false)
+        precondition(!revoked.window.isArmed && !revoked.coordinator.display.physicalOff)
 
         let delayedName = try Fixture(directory: root)
         delayedName.arm()
@@ -343,6 +412,66 @@ private final class Fixture {
             fixture.clock.advance(20)
             precondition(fixture.coordinator.display.removals == removals)
         }
+        let warm = try Fixture(directory: root)
+        warm.disconnect()
+        warm.store.config.connectionPreset = warm.store.config.devices[0].preset
+        warm.store.config.devices = [warm.store.config.devices[0]]
+        let session = warm.coordinator
+        session.monitor.connected = true
+        session.monitor.onConnect?(nil)
+        let defaultID = session.display.activeDisplayID
+        precondition(defaultID != nil && session.display.physicalOff && session.controllerName == nil)
+        warm.clock.advance(31)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(session.display.activeDisplayID == defaultID)
+        session.monitor.onConnect?("未登记控制端")
+        precondition(session.controllerName == "未登记控制端" && session.display.activeDisplayID == defaultID)
+        let withoutException = warm.store.config
+        warm.store.config.devices[0].displayPolicy = .unmanaged
+        session.configChanged(previous: withoutException)
+        precondition(session.monitor.hasDisplayExceptions && session.controllerName == nil)
+        UUReader.names = ["iPad"]
+        session.monitor.finishRead(fresh: false)
+        precondition(session.display.activeDisplayID == defaultID)
+        session.monitor.finishRead()
+        precondition(session.controllerName == "iPad" && !session.display.isActive)
+        let creations = session.display.creations
+        session.monitor.onConnect?("未登记控制端")
+        precondition(!session.display.isActive, "设备切换时不要重放连接默认")
+        UUReader.names = ["未登记控制端"]
+        session.monitor.finishRead()
+        precondition(session.display.creations == creations + 1 && session.display.current?.preset == warm.store.config.defaultDisplayPreset)
+        warm.disconnect()
+        UUReader.names = nil
+        session.monitor.connected = true
+        session.monitor.onConnect?(nil)
+        session.monitor.finishRead()
+        let beforeTimeout = session.display.activeDisplayID
+        warm.clock.advance(31)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(beforeTimeout != nil && session.display.activeDisplayID == beforeTimeout)
+        session.monitor.onConnect?("iPad")
+        UUReader.names = ["iPad"]
+        session.monitor.finishRead()
+        precondition(!session.display.isActive, "超时后仍接受新鲜例外")
+        warm.disconnect()
+        UUReader.isTrusted = false
+        session.monitor.connected = true
+        session.monitor.onConnect?(nil)
+        precondition(!session.display.isActive)
+        UUReader.isTrusted = true
+        session.monitor.onTrustChange?(true)
+        precondition(session.display.isActive)
+        session.setPaused(true)
+        session.monitor.finishRead()
+        precondition(!session.display.isActive)
+        session.setPaused(false)
+        precondition(session.display.isActive)
+        session.shutdown {}
+        session.monitor.finishRead()
+        session.monitor.onConnect?(nil)
+        precondition(!session.display.isActive)
+
         let grouped = try Fixture(directory: root)
         let prior = grouped.store.config
         grouped.store.config.mobilePreset = DisplayPreset(width: 3008, height: 1692, hiDPI: true)
@@ -365,7 +494,7 @@ private final class Fixture {
         grouped.arm()
         grouped.disconnect()
         let beforeDisabling = grouped.store.config
-        grouped.store.config.computerPreset = nil
+        grouped.store.config.unmanagedGroups = [.computer]
         grouped.coordinator.configChanged(previous: beforeDisabling)
         precondition(!grouped.window.isArmed && !grouped.coordinator.display.isActive)
 
@@ -376,14 +505,14 @@ private final class Fixture {
         queued.connect("computer")
         precondition(queued.coordinator.display.queued != nil && !queued.coordinator.display.isActive)
         let enabled = queued.store.config
-        queued.store.config.computerPreset = nil
+        queued.store.config.unmanagedGroups = [.computer]
         queued.coordinator.configChanged(previous: enabled)
         precondition(queued.coordinator.display.queued == nil && !queued.coordinator.display.physicalOff)
 
         let sharedSize = try Fixture(directory: root)
         sharedSize.store.config.computerPreset = sharedSize.store.config.devices[0].preset
         sharedSize.connect("computer")
-        precondition(sharedSize.coordinator.display.current?.name == "iPad")
+        precondition(sharedSize.coordinator.display.current?.name == "computer")
         sharedSize.arm()
         sharedSize.disconnect()
         let beforePad = sharedSize.store.config
@@ -391,7 +520,7 @@ private final class Fixture {
         sharedSize.coordinator.configChanged(previous: beforePad)
         precondition(sharedSize.window.isArmed && sharedSize.coordinator.display.isActive)
         let beforeComputer = sharedSize.store.config
-        sharedSize.store.config.computerPreset = nil
+        sharedSize.store.config.unmanagedGroups = [.computer]
         sharedSize.coordinator.configChanged(previous: beforeComputer)
         precondition(!sharedSize.window.isArmed && !sharedSize.coordinator.display.isActive)
 

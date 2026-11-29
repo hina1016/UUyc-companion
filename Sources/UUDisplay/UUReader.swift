@@ -25,12 +25,15 @@ enum UUReader {
 
     private static func role(_ el: AXUIElement) -> String? { attr(el, kAXRoleAttribute) as? String }
     private static func value(_ el: AXUIElement) -> String? { attr(el, kAXValueAttribute) as? String }
+    private static func children(_ el: AXUIElement) -> [AXUIElement] {
+        (attr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    }
 
     /// 先序遍历；UU 的 AX 树存在环，必须限制深度
     private static func flatten(_ el: AXUIElement, depth: Int = 0, into out: inout [AXUIElement]) {
         guard depth < 25 else { return }
         out.append(el)
-        for k in (attr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+        for k in children(el) {
             flatten(k, depth: depth + 1, into: &out)
         }
     }
@@ -100,22 +103,84 @@ enum UUReader {
         return result.enumerated().sorted { (ys[$0.element.name] ?? 0, $0.offset) < (ys[$1.element.name] ?? 0, $1.offset) }.map(\.element)
     }
 
-    /// 读取「本机被控中」表格里的控制端设备名。主窗口不存在返回 nil，无人控制返回 []
-    static func readControllers() -> [String]? {
+    /// 优先读已确认的被控表格。旧版或过渡界面仍按原先序顺序检查所有窗口中的行。
+    static func readControllers(sample: ControllerReadSample? = nil) -> [String]? {
         let wins = windows()
         guard !wins.isEmpty else { return nil }
-        var all: [AXUIElement] = []
-        wins.forEach { flatten($0, into: &all) }
+        sample?.record(.window)
+        for win in wins {
+            guard let table = controlledTable(in: win) else { continue }
+            sample?.record(.table)
+            if wins.count == 1, let rows = attr(table, kAXRowsAttribute) as? [AXUIElement], rows.count == 1 {
+                let names = controllerNames(in: rows, sample: sample)
+                if !names.isEmpty { return names }
+            }
+        }
+        return controllerNames(in: wins, sample: sample)
+    }
+
+    private static func controlledTable(in window: AXUIElement) -> AXUIElement? {
+        var sawHeading = false
+        for item in children(window) {
+            switch role(item) {
+            case kAXStaticTextRole where !sawHeading:
+                sawHeading = value(item) == "本机被控中"
+            case kAXTableRole where sawHeading:
+                return item
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    private static let nodeAttributes = [kAXRoleAttribute, kAXChildrenAttribute, kAXValueAttribute] as CFArray
+
+    private static func controllerNames(in roots: [AXUIElement], sample: ControllerReadSample?) -> [String] {
+        var rows: [(depth: Int, started: TimeInterval, texts: [String])] = []
+        var activeRows: [Int] = []
+        var path = Set<AXUIElement>()
+        func visit(_ element: AXUIElement, depth: Int) {
+            // 查找行从窗口限深；已找到的行从行根重新限深，以兼容旧版深嵌套结构。
+            let inRowRange = activeRows.last.map { depth - rows[$0].depth < 25 } ?? false
+            guard depth < 25 || inRowRange, path.insert(element).inserted else { return }
+            defer { path.remove(element) }
+            var result: CFArray?
+            let status = AXUIElementCopyMultipleAttributeValues(element, nodeAttributes, [], &result)
+            let values = result as? [AnyObject]
+            let nodeRole: String?
+            let children: [AXUIElement]
+            let text: String?
+            if status == .success, let values, values.count == 3 {
+                nodeRole = values[0] as? String
+                children = values[1] as? [AXUIElement] ?? []
+                text = values[2] as? String
+            } else {
+                nodeRole = role(element)
+                children = Self.children(element)
+                text = nodeRole == kAXStaticTextRole && !activeRows.isEmpty ? value(element) : nil
+            }
+            let beginsRow = nodeRole == kAXRowRole && depth < 25
+            if beginsRow {
+                activeRows.append(rows.count)
+                rows.append((depth, ProcessInfo.processInfo.systemUptime, []))
+            }
+            if nodeRole == kAXStaticTextRole, let text {
+                for index in activeRows where depth - rows[index].depth < 25 {
+                    rows[index].texts.append(text)
+                }
+            }
+            for child in children { visit(child, depth: depth + 1) }
+            if beginsRow { activeRows.removeLast() }
+        }
+        for root in roots { visit(root, depth: 0) }
         var names: [String] = []
-        for row in all where role(row) == kAXRowRole {
-            var inner: [AXUIElement] = []
-            flatten(row, into: &inner)
-            let texts = inner.filter { role($0) == kAXStaticTextRole }.compactMap { value($0) }
-            // 只接受带「远程控制」标记的行，避免其他表格误触发连入。
-            guard texts.contains("远程控制") else { continue }
-            if let n = texts.first(where: { $0 != "远程控制" && !$0.hasPrefix("连接时长") && !$0.isEmpty }),
-               !names.contains(n) {
-                names.append(n)
+        for row in rows where row.texts.contains("远程控制") {
+            sample?.record(.remoteControlRow)
+            if let name = row.texts.first(where: { $0 != "远程控制" && !$0.hasPrefix("连接时长") && !$0.isEmpty }),
+               !names.contains(name) {
+                names.append(name)
+                if names.count == 1 { sample?.recordName(rowStarted: row.started) }
             }
         }
         return names

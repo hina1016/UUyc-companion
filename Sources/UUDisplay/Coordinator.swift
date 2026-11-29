@@ -1,5 +1,5 @@
 // 连入/断开 → 选设备配置 → 建屏/还原
-// 只处理 UU 设备列表里、且填了分辨率的设备；读不到名字或认不出就不调整，交给 UU远程 自己处理
+// 连入先应用连接默认规格；新鲜设备名只用于识别例外和声音重连。
 import AppKit
 
 final class Coordinator {
@@ -18,9 +18,13 @@ final class Coordinator {
     var onChange: (() -> Void)?
 
     private(set) var controllerName: String?
-    private var namePoll: Timer?
+    private var controllerReadTiming: ControllerReadTiming?
+    private var nameDeadline: Timer?
     private var connectedAt = Date.distantPast
     private var openedUUWindow = false
+    private var sessionStarted = false
+    private var shuttingDown = false
+    private let now: () -> Date
 
     /// 调试：模拟连入的控制端名称（不读 UU）
     var simulatedName: String?
@@ -28,15 +32,15 @@ final class Coordinator {
     var connected: Bool { monitor.connected || simulatedName != nil }
 
     init(store: ConfigStore = .shared, audioReconnect: AudioReconnectWindow = AudioReconnectWindow(),
-         audioCapture: AudioCaptureMonitor = AudioCaptureMonitor()) {
+         audioCapture: AudioCaptureMonitor = AudioCaptureMonitor(), now: @escaping () -> Date = Date.init) {
         self.store = store
         self.audioReconnect = audioReconnect
         self.audioCapture = audioCapture
+        self.now = now
         audioReconnect.onExpire = { [weak self] wasDisconnected in
             guard let self else { return }
             if wasDisconnected {
-                self.namePoll?.invalidate()
-                self.namePoll = nil
+                self.stopNameLookup()
                 self.display.remove()
                 self.audioRecoveryNotice = "15 秒已结束，未完成重连；正在恢复屏幕。重新连接后可再次尝试。"
                 self.audioRecoveryOutcome = .expired
@@ -115,7 +119,21 @@ final class Coordinator {
         display.canDisableForConnection = { [weak self] in self?.connected == true }
         display.shouldDisablePhysical = { [weak self] in self?.physicalDisableAllowed ?? false }
         display.recoverIfNeeded()
-        monitor.onConnect = { [weak self] in self?.handleConnect() }
+        monitor.hasDisplayExceptions = store.config.hasDisplayExceptions
+        monitor.onConnect = { [weak self] name in self?.handleConnect(observedName: name) }
+        monitor.onTrustChange = { [weak self] trusted in
+            guard let self, !self.shuttingDown else { return }
+            if trusted {
+                if self.connected && !self.sessionStarted { self.handleConnect() }
+            } else if self.connected || self.audioReconnect.isArmed {
+                self.stopNameLookup()
+                self.sessionStarted = false
+                self.controllerName = nil
+                self.cancelAudioRecovery()
+                self.display.remove(endingSession: false)
+                self.notifyChange()
+            }
+        }
         monitor.onDisconnect = { [weak self] in self?.handleDisconnect() }
         monitor.start()
     }
@@ -145,28 +163,65 @@ final class Coordinator {
 
     // MARK: - 事件
 
-    func handleConnect() {
-        if controllerName == nil { audioRecoveryNotice = nil }
-        audioRecoveryError = nil
-        connectedAt = Date()
-        controllerName = nil
-        openedUUWindow = false
-        notifyChange()
-        guard !store.config.paused else { return }
-        if pollName() { return }
-        namePoll?.invalidate()
-        namePoll = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
-            guard let self else { return t.invalidate() }
-            if self.pollName() { t.invalidate() }
+    func handleConnect(observedName: String? = nil) {
+        guard !shuttingDown, !store.config.paused else { return }
+        if let simulatedName {
+            stopNameLookup()
+            sessionStarted = true
+            resolve(simulatedName)
+            return
         }
+        guard UUReader.isTrusted else { notifyChange(); return }
+        if !sessionStarted {
+            sessionStarted = true
+            audioRecoveryNotice = nil
+            audioRecoveryError = nil
+            if !audioReconnect.isArmed {
+                Log.info("检测到连入，应用连接默认虚拟屏 · \(store.config.defaultDisplayPreset.summary)")
+                apply(store.config.resolvedDevice(named: nil))
+            }
+        }
+        if !store.config.hasDisplayExceptions && !audioReconnect.isArmed {
+            if let observedName { controllerName = observedName }
+            notifyChange()
+            return
+        }
+        if let observedName, observedName == controllerName { return }
+        if nameDeadline == nil {
+            controllerReadTiming = ControllerReadTiming()
+            connectedAt = now()
+            openedUUWindow = false
+            controllerName = nil
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
+                guard let self, self.nameDeadline === timer else { return timer.invalidate() }
+                if self.now().timeIntervalSince(self.connectedAt) >= 30 {
+                    Log.info("30 秒内未读到控制端名称，停止等待" + (self.controllerReadTiming?.timeoutSummary() ?? ""))
+                    self.stopNameLookup()
+                }
+            }
+            nameDeadline = timer
+            RunLoop.main.add(timer, forMode: .common)
+            // 例外和声音重连只能采用本次请求的新鲜读回。
+            monitor.requestNameReads { [weak self] sample, ended, names, fresh in
+                self?.receivedNameRead(sample, ended: ended, names: names, fresh: fresh)
+            }
+        }
+        notifyChange()
+    }
+
+    private func stopNameLookup() {
+        nameDeadline?.invalidate()
+        nameDeadline = nil
+        monitor.cancelNameReads()
     }
 
     func handleDisconnect() {
+        sessionStarted = false
+        controllerReadTiming = nil
         audioRecoveryNotice = nil
         audioRecoveryOutcome = nil
         audioRecoveryError = nil
-        namePoll?.invalidate()
-        namePoll = nil
+        stopNameLookup()
         if !store.config.paused, physicalDisableAllowed, display.physicalOff, display.onlyVirtualDisplaysOnline, display.canRetainForReconnect,
            audioReconnect.holdOnDisconnect(displayID: display.activeDisplayID) {
             Log.info("声音恢复：远程已断开，暂时保留同一虚拟屏等待重连")
@@ -178,48 +233,24 @@ final class Coordinator {
         notifyChange()
     }
 
-    /// 返回 true 表示已拿到名称、无需继续轮询
-    private func pollName() -> Bool {
-        guard connected, !store.config.paused else { return true }
-        let elapsed = Date().timeIntervalSince(connectedAt)
-
-        if let name = simulatedName ?? readControllerName() {
+    private func receivedNameRead(_ sample: ControllerReadSample, ended: TimeInterval, names: [String]?, fresh: Bool) {
+        guard nameDeadline != nil, connected, !shuttingDown, !store.config.paused, UUReader.isTrusted else { return }
+        controllerReadTiming?.consume(sample, ended: ended, fresh: fresh)
+        guard fresh else { return }
+        if let name = names?.first {
+            stopNameLookup()
             resolve(name)
-            return true
-        }
-        if elapsed >= 30 {
-            Log.info("30 秒内未读到控制端名称，停止等待")
-            return true
-        }
-        return false
-    }
-
-    private func readControllerName() -> String? {
-        guard UUReader.isTrusted else { return nil }
-        switch UUReader.readControllers() {
-        case .none:
-            // 主窗口没开：打开一次 UU 主界面再读
-            if !openedUUWindow {
-                openedUUWindow = true
-                Log.info("UU 主窗口未打开，尝试打开以读取控制端名称")
-                UUReader.showMainWindow()
-            }
-            return nil
-        case .some(let names):
-            return names.first
+        } else if names == nil && !openedUUWindow {
+            openedUUWindow = true
+            Log.info("UU 主窗口未打开，尝试打开以读取控制端名称")
+            UUReader.showMainWindow()
         }
     }
 
     private func resolve(_ name: String) {
         controllerName = name
         Log.info("控制端：\(name)")
-        let cfg: DeviceConfig?
-        if simulatedName != nil && !store.config.devices.contains(where: { $0.name == name }) {
-            // 调试模拟：未配置的名称用固定测试尺寸
-            cfg = DeviceConfig(name: name, kind: .tablet, width: 2360, height: 1640)
-        } else {
-            cfg = store.config.resolvedDevice(named: name)
-        }
+        let cfg = store.config.resolvedDevice(named: name)
         if audioReconnect.isArmed {
             if let cfg, display.matches(cfg), display.canRetainForReconnect, display.physicalOff, display.onlyVirtualDisplaysOnline,
                audioReconnect.lease?.displayID == display.activeDisplayID, audioReconnect.remainingSeconds > 0 {
@@ -239,11 +270,10 @@ final class Coordinator {
         defer { notifyChange() }
         guard let cfg else {
             // 等待系统就绪时可能已有建屏目标，但尚未产生虚拟屏对象。
-            display.remove()
-            Log.info("无可用虚拟屏配置，不切换")
+            display.remove(endingSession: false)
+            Log.info("设备例外由 UU 决定，恢复原有屏幕")
             return
         }
-        if display.matches(cfg) { return }
         display.create(cfg)
     }
 
@@ -252,8 +282,10 @@ final class Coordinator {
     func setPaused(_ paused: Bool) {
         store.config.paused = paused
         if paused {
+            sessionStarted = false
+            controllerName = nil
             cancelAudioRecovery()
-            namePoll?.invalidate()
+            stopNameLookup()
             display.remove()
         } else if connected {
             handleConnect()
@@ -263,12 +295,30 @@ final class Coordinator {
 
     /// 配置变更后，若正在被控则按新配置重新应用
     func configChanged(previous: AppConfig) {
-        let relevantName = controllerName ?? (audioReconnect.isArmed ? reconnectControllerName : nil)
-        if let name = relevantName,
-           previous.resolvedDevice(named: name)?.preset == store.config.resolvedDevice(named: name)?.preset { return }
-        cancelAudioRecovery()
-        if connected, !store.config.paused {
-            if let name = controllerName { resolve(name) } else { handleConnect() }
+        guard !shuttingDown else { return }
+        let config = store.config
+        monitor.hasDisplayExceptions = config.hasDisplayExceptions
+        let name = controllerName ?? (audioReconnect.isArmed ? reconnectControllerName : nil)
+        let sameTarget = previous.resolvedDevice(named: name)?.preset == config.resolvedDevice(named: name)?.preset
+        if audioReconnect.isArmed {
+            if sameTarget { return }
+            cancelAudioRecovery()
+        }
+        guard connected, !config.paused, simulatedName != nil || UUReader.isTrusted else { return }
+        if !previous.hasDisplayExceptions && config.hasDisplayExceptions && simulatedName == nil {
+            // 上一次低频读到的名字可能已经变了，新增例外时重新确认。
+            controllerName = nil
+            apply(config.resolvedDevice(named: nil))
+            handleConnect()
+        } else if !config.hasDisplayExceptions {
+            stopNameLookup()
+            apply(config.resolvedDevice(named: controllerName))
+        } else if !sameTarget {
+            if let name = controllerName { resolve(name) }
+            else {
+                apply(config.resolvedDevice(named: nil))
+                handleConnect()
+            }
         }
         notifyChange()
     }
@@ -291,6 +341,8 @@ final class Coordinator {
     }
 
     func shutdown(completion: @escaping () -> Void) {
+        shuttingDown = true
+        stopNameLookup()
         audioReconnect.cancel()
         audioCapture.updateContext(connected: false, displayID: nil, onlyVirtual: false)
         display.remove(completion: completion)

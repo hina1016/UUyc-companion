@@ -3,27 +3,37 @@ import CoreGraphics
 import Foundation
 
 final class UUMonitor {
-    var onConnect: (() -> Void)?
+    typealias NameReadHandler = (ControllerReadSample, TimeInterval, [String]?, Bool) -> Void
+    var onConnect: ((String?) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onTrustChange: ((Bool) -> Void)?
+    var hasDisplayExceptions = false
     private(set) var connected = false
 
     private var timer: Timer?
     private var session = UUConnectionState()
     private let readerQueue = DispatchQueue(label: "uudisplay.controller-reader", qos: .utility)
     private var readInFlight = false
+    private var sessionGeneration = 0
+    private var lookupGeneration = 0
+    private var nameReadHandler: NameReadHandler?
     private var controllers: [String]?
     private var controllersReadAt = Date.distantPast
+    private var lastReadStarted = Date.distantPast
+    private var lastTrusted: Bool?
 
     private let trusted: () -> Bool
-    private let readControllers: () -> [String]?
+    private let readControllers: (ControllerReadSample?) -> [String]?
     private let hasOverlay: () -> Bool
+    private let now: () -> Date
 
     init(trusted: @escaping () -> Bool = { UUReader.isTrusted },
-         readControllers: @escaping () -> [String]? = { UUReader.readControllers() },
-         hasOverlay: @escaping () -> Bool = { UUMonitor.overlayPresent() }) {
+         readControllers: @escaping (ControllerReadSample?) -> [String]? = { UUReader.readControllers(sample: $0) },
+         hasOverlay: @escaping () -> Bool = { UUMonitor.overlayPresent() }, now: @escaping () -> Date = Date.init) {
         self.trusted = trusted
         self.readControllers = readControllers
         self.hasOverlay = hasOverlay
+        self.now = now
     }
 
     static func overlayPresent() -> Bool {
@@ -38,45 +48,96 @@ final class UUMonitor {
         tick()
     }
 
-    private func tick() {
-        guard trusted() else {
+    func requestNameReads(_ handler: @escaping NameReadHandler) {
+        lookupGeneration += 1
+        nameReadHandler = handler
+        if trusted() { startReadIfIdle() }
+    }
+
+    func cancelNameReads() {
+        lookupGeneration += 1
+        nameReadHandler = nil
+    }
+
+    func tick() {
+        let authorized = trusted()
+        let overlay = hasOverlay()
+        let previousTrust = lastTrusted
+        lastTrusted = authorized
+        if !authorized {
+            if previousTrust == true {
+                sessionGeneration += 1
+                lastReadStarted = .distantPast
+                onTrustChange?(false)
+            }
             controllers = nil
             controllersReadAt = .distantPast
-            apply(controllers: nil)
+            apply(overlay: overlay, controllers: nil)
             return
         }
-        // 每次 tick 仍检测覆盖窗口；AX 卡顿不能阻塞原来的检测路径。
-        let fresh = Date().timeIntervalSince(controllersReadAt) <= 1
-        apply(controllers: fresh ? controllers : nil)
+        let time = now()
+        let fresh = time.timeIntervalSince(controllersReadAt) <= 1
+        apply(overlay: overlay, controllers: fresh ? controllers : nil)
+        if previousTrust == false { onTrustChange?(true) }
+        // 窗口每拍检查。只靠表格保活或正在认例外时仍每拍读，避免误判断开。
+        let interval: TimeInterval
+        if nameReadHandler != nil || (connected && (!overlay || hasDisplayExceptions)) { interval = 0 }
+        else { interval = connected ? 4 : 2 }
+        if time.timeIntervalSince(lastReadStarted) >= interval { startReadIfIdle() }
+    }
+
+    private func startReadIfIdle() {
         // AX 调用可能阻塞；后台串行读取且不堆积任务。
         guard !readInFlight else { return }
         readInFlight = true
-        let started = Date()
+        let started = now()
+        lastReadStarted = started
+        let generation = sessionGeneration
+        let lookup = lookupGeneration
+        let requested = nameReadHandler != nil
         let read = readControllers
-        readerQueue.async { [weak self] in
-            let controllers = read()
+        readerQueue.async(qos: requested ? .userInitiated : .utility) { [weak self] in
+            let sample = requested ? ControllerReadSample() : nil
+            let controllers = read(sample)
+            let ended = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readInFlight = false
+                guard generation == self.sessionGeneration, self.trusted() else { return }
                 // 不使用延迟过久的界面快照确认连接。
-                self.controllers = Date().timeIntervalSince(started) <= 2 ? controllers : nil
-                self.controllersReadAt = Date()
-                self.apply(controllers: self.controllers)
+                self.controllersReadAt = self.now()
+                let fresh = self.controllersReadAt.timeIntervalSince(started) <= 2
+                self.controllers = fresh ? controllers : nil
+                if self.controllers?.first != nil || self.connected {
+                    self.apply(overlay: self.hasOverlay(), controllers: self.controllers)
+                }
+                if generation == self.sessionGeneration, lookup == self.lookupGeneration, let sample {
+                    // 整窗扫描可能很慢。当前会话刚读过的目标行仍可用于确认；缓存绝不放宽。
+                    let delivered = ProcessInfo.processInfo.systemUptime
+                    let rowIsFresh = sample.nameRowStarted.map { delivered - $0 <= 2 } ?? false
+                    let missingWindowIsRecent = controllers == nil && delivered - ended <= 2
+                    self.nameReadHandler?(sample, ended, controllers, fresh || rowIsFresh || missingWindowIsRecent)
+                } else if self.nameReadHandler != nil {
+                    // 连入前已在途的监测快照不能确认新会话；直接发起本轮读取。
+                    self.startReadIfIdle()
+                }
             }
         }
     }
 
-    private func apply(controllers: [String]?) {
-        switch session.update(overlay: hasOverlay(), controllers: controllers, now: Date()) {
+    private func apply(overlay: Bool, controllers: [String]?) {
+        switch session.update(overlay: overlay, controllers: controllers, now: now()) {
         case .connected:
             connected = true
             Log.info("检测到 UU 连入（覆盖窗口或被控设备表格）")
-            onConnect?()
+            onConnect?(controllers?.first)
         case .controllerChanged:
             Log.info("检测到 UU 控制端变化")
-            onConnect?()
+            onConnect?(controllers?.first)
         case .disconnected:
             connected = false
+            sessionGeneration += 1
+            self.controllers = nil
             Log.info("检测到 UU 断开")
             onDisconnect?()
         case nil:

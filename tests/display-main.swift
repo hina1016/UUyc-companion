@@ -13,7 +13,9 @@ func CGGetOnlineDisplayList(_ max: UInt32, _ ids: UnsafeMutablePointer<CGDirectD
 func CGDisplayVendorNumber(_ id: CGDirectDisplayID) -> UInt32 { DisplaySimulation.descriptors[id]?.vendorID ?? 0 }
 func CGDisplayModelNumber(_ id: CGDirectDisplayID) -> UInt32 { DisplaySimulation.descriptors[id]?.productID ?? 0 }
 func CGDisplaySerialNumber(_ id: CGDirectDisplayID) -> UInt32 { DisplaySimulation.descriptors[id]?.serialNum ?? 0 }
-func CGMainDisplayID() -> CGDirectDisplayID { ConfigurationSimulation.mainDisplay }
+func CGMainDisplayID() -> CGDirectDisplayID {
+    DisplaySimulation.online.contains(ConfigurationSimulation.mainDisplay) ? ConfigurationSimulation.mainDisplay : 1
+}
 func CGDisplayBounds(_ id: CGDirectDisplayID) -> CGRect {
     CGRect(origin: ConfigurationSimulation.origins[id] ?? CGPoint(x: id == 1 ? 0 : 1200, y: 0),
            size: CGSize(width: 1200, height: 800))
@@ -54,6 +56,7 @@ func applyDisplayConfig(_ work: (CGDisplayConfigRef?) -> CGError) -> CGError {
 }
 enum Log { static func info(_ message: String) {} }
 enum VirtualDesktopMode {
+    static var selected: [CGDirectDisplayID] = []
     static var applied = true
     static var refuseNextSelection = false
     static var fallbackWhenOffline: CGDirectDisplayID?
@@ -69,6 +72,7 @@ enum VirtualDesktopMode {
     static func selectIfNeeded(_ transaction: CGDisplayConfigRef?, display id: CGDirectDisplayID, desired: DeviceConfig) -> CGError {
         if refuseNextSelection { refuseNextSelection = false; return .failure }
         ConfigurationSimulation.requestedMain = id
+        selected.append(id)
         if !matches(id, desired), acceptsCorrection {
             applied = true
             correctionCount += 1
@@ -162,6 +166,82 @@ private final class Driver {
         let a = DeviceConfig(name: "iPad", kind: .tablet, width: 2360, height: 1640)
         let b = DeviceConfig(name: "phone", kind: .phone, width: 2400, height: 1080)
         let c = DeviceConfig(name: "changed", kind: .tablet, width: 3024, height: 1964, hiDPI: false)
+        let warm = Driver(directory: directory)
+        warm.manager.shouldDisablePhysical = { true }
+        warm.manager.create(a)
+        let defaultID = DisplaySimulation.creations.last!.id
+        var sameSize = a
+        sameSize.name = "迟到的名字"
+        warm.manager.create(sameSize)
+        warm.settle()
+        precondition(warm.manager.activeDisplayID == defaultID && DisplaySimulation.creations.count == 1)
+        precondition(warm.manager.current == sameSize && PhysicalDisplays.pending == [1])
+        warm.manager.restorePhysicalNow()
+        warm.settle()
+        warm.manager.remove(endingSession: false)
+        warm.settle()
+        warm.manager.create(b)
+        warm.settle()
+        precondition(PhysicalDisplays.pending == nil, "本次手动恢复必须跨设备例外保留")
+        warm.disconnect()
+
+        let cancel = Driver(directory: directory)
+        let writes = ConfigurationSimulation.transactions.count
+        let disables = PhysicalDisplays.disableAttempts.count
+        cancel.manager.create(a)
+        cancel.disconnect()
+        precondition(ConfigurationSimulation.transactions.count == writes && PhysicalDisplays.disableAttempts.count == disables)
+
+        let changed = Driver(directory: directory)
+        changed.manager.create(a)
+        let rejected = DisplaySimulation.creations.last!.id
+        changed.manager.create(b)
+        changed.settle()
+        precondition(changed.manager.current == b && !DisplaySimulation.live.contains(rejected))
+        precondition(!VirtualDesktopMode.selected.contains(rejected), "及时识别的例外不应先把默认屏设为主屏")
+        changed.disconnect()
+        let fallback = Driver(directory: directory)
+        fallback.manager.shouldDisablePhysical = { true }
+        fallback.manager.create(a)
+        let first = DisplaySimulation.creations.last!.id
+        fallback.manager.create(b)
+        VirtualDesktopMode.refuseNextSelection = true
+        fallback.settle()
+        precondition(CGMainDisplayID() == 1 && !fallback.manager.modeMatchesConfiguration && PhysicalDisplays.pending == nil)
+        fallback.manager.create(a)
+        fallback.settle()
+        precondition(CGMainDisplayID() == first && fallback.manager.modeMatchesConfiguration && PhysicalDisplays.pending == [1])
+        fallback.disconnect()
+
+        let restoreFirst = Driver(directory: directory)
+        restoreFirst.manager.shouldDisablePhysical = { true }
+        restoreFirst.manager.create(a)
+        restoreFirst.settle()
+        let lastWorkingID = restoreFirst.manager.activeDisplayID!
+        precondition(restoreFirst.manager.onlyVirtualDisplaysOnline)
+        restoreFirst.manager.create(b)
+        VirtualDesktopMode.applied = false
+        ConfigurationSimulation.configureError = .failure
+        restoreFirst.until { PhysicalDisplays.pending == nil }
+        precondition(DisplaySimulation.live.contains(lastWorkingID) && DisplaySimulation.online.contains(1))
+        ConfigurationSimulation.configureError = .success
+        VirtualDesktopMode.applied = true
+        restoreFirst.disconnect()
+
+        let oneSlot = Driver(directory: directory)
+        oneSlot.manager.create(a)
+        let occupied = CGVirtualDisplayDescriptor()
+        occupied.vendorID = VirtualDisplayIdentityPool.vendorID
+        occupied.productID = VirtualDisplayIdentityPool.productID
+        occupied.serialNum = VirtualDisplayIdentityPool.serials.first { $0 != DisplaySimulation.creations.last!.serial }!
+        DisplaySimulation.descriptors[90] = occupied
+        DisplaySimulation.online.insert(90)
+        oneSlot.manager.create(b)
+        oneSlot.settle()
+        precondition(oneSlot.manager.current == b && oneSlot.manager.modeMatchesConfiguration)
+        DisplaySimulation.online.remove(90)
+        DisplaySimulation.descriptors[90] = nil
+        oneSlot.disconnect()
         // 模式事务可提交但系统仍保持小桌面，或无法选模，均不得关闭原屏。
         driver.manager.shouldDisablePhysical = { true }
         VirtualDesktopMode.applied = false

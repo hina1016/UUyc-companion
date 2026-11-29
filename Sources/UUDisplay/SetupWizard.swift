@@ -3,9 +3,12 @@ import AppKit
 import SwiftUI
 
 enum PresetTarget: Equatable {
+    case connection
     case group(DeviceGroup)
     case device(String)
 }
+
+enum GroupDisplayMode { case inherit, custom, unmanaged }
 
 final class WizardModel: ObservableObject {
     @Published private(set) var config: AppConfig
@@ -15,7 +18,11 @@ final class WizardModel: ObservableObject {
     @Published var collapsedComputers = false
     @Published var collapsedMobiles = false
     @Published var editing: PresetTarget?
-    @Published var useVirtual = false
+    @Published var groupMode = GroupDisplayMode.inherit
+    var useVirtual: Bool {
+        if case .group = editing { return groupMode == .custom }
+        return true
+    }
     @Published var width = ""
     @Published var height = ""
     @Published var hiDPI = false
@@ -83,12 +90,15 @@ final class WizardModel: ObservableObject {
     func edit(_ target: PresetTarget) {
         let preset: DisplayPreset?
         switch target {
-        case .group(let group): preset = config.defaultPreset(for: group)
+        case .connection: preset = config.defaultDisplayPreset
+        case .group(let group):
+            let custom = group == .computer ? config.computerPreset : config.mobilePreset
+            groupMode = config.unmanagedGroups?.contains(group) == true ? .unmanaged : (custom == nil ? .inherit : .custom)
+            preset = custom ?? config.defaultDisplayPreset
         case .device(let name):
             guard let row = rows.first(where: { $0.name == name }) else { return }
             preset = row.hasSize ? row.preset : config.defaultPreset(for: row.group)
         }
-        useVirtual = preset != nil || target.isDevice
         width = preset.map { String($0.width) } ?? ""
         height = preset.map { String($0.height) } ?? ""
         hiDPI = preset?.hiDPI ?? false
@@ -105,8 +115,15 @@ final class WizardModel: ObservableObject {
         guard let editing, !useVirtual || draftPreset != nil else { return }
         let preset = useVirtual ? draftPreset : nil
         switch editing {
-        case .group(.computer): guard save({ $0.computerPreset = preset }) else { return }
-        case .group(.mobile): guard save({ $0.mobilePreset = preset }) else { return }
+        case .connection:
+            guard let preset, save({ $0.connectionPreset = preset }) else { return }
+        case .group(let group):
+            guard save({ config in
+                var unmanaged = config.unmanagedGroups ?? []
+                if groupMode == .unmanaged { unmanaged.insert(group) } else { unmanaged.remove(group) }
+                config.unmanagedGroups = unmanaged
+                if group == .computer { config.computerPreset = preset } else { config.mobilePreset = preset }
+            }) else { return }
         case .device(let name):
             guard let preset, var row = rows.first(where: { $0.name == name }) else { return }
             row.displayPolicy = .custom
@@ -116,13 +133,6 @@ final class WizardModel: ObservableObject {
             guard update(row) else { return }
         }
         self.editing = nil
-    }
-}
-
-private extension PresetTarget {
-    var isDevice: Bool {
-        if case .device = self { return true }
-        return false
     }
 }
 
@@ -177,11 +187,15 @@ private struct PresetEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             switch target {
+            case .connection:
+                Text("连接默认虚拟屏").font(.headline)
+                Text("使用单独设置的设备会在识别后切到已保存的规格。").font(.caption).foregroundStyle(.secondary)
             case .group(let group):
                 Text("\(group.title)组默认设置").font(.headline)
-                Picker("虚拟屏", selection: $model.useVirtual) {
-                    Text("由 UU 远程决定").tag(false)
-                    Text("指定虚拟屏").tag(true)
+                Picker("虚拟屏", selection: $model.groupMode) {
+                    Text("跟随连接默认").tag(GroupDisplayMode.inherit)
+                    Text("指定虚拟屏").tag(GroupDisplayMode.custom)
+                    Text("由 UU 决定").tag(GroupDisplayMode.unmanaged)
                 }.pickerStyle(.segmented).labelsHidden()
             case .device(let name): Text("\(name) · 单独设置").font(.headline)
             }
@@ -313,6 +327,13 @@ struct WizardView: View {
             if let error = model.saveError { Text(error).foregroundStyle(.red) }
             else if let message = model.message { Text(message).foregroundStyle(.secondary) }
             if !model.trusted { Button("去授权…") { openPermissions?() } }
+            HStack {
+                Text("连接默认虚拟屏").font(.headline)
+                Spacer()
+                Text(model.config.defaultDisplayPreset.summary).foregroundStyle(.secondary)
+                Button("编辑…") { model.edit(.connection) }
+                    .accessibilityLabel("编辑连接默认虚拟屏").presetEditor(.connection, model: model)
+            }
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {

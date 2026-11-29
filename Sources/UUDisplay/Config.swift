@@ -38,6 +38,8 @@ struct DisplayPreset: Codable, Hashable {
     var hiDPI: Bool
 
     var isValid: Bool { DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height) }
+    var desktopWidth: Int { hiDPI ? width / 2 : width }
+    var desktopHeight: Int { hiDPI ? height / 2 : height }
     var summary: String { "\(width)×\(height) · \(hiDPI ? "2× HiDPI" : "1×")" }
 }
 
@@ -76,8 +78,8 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     var hasSize: Bool { preset.isValid }
     static let validSize = 320...16384
 
-    var desktopWidth: Int { hiDPI ? width / 2 : width }
-    var desktopHeight: Int { hiDPI ? height / 2 : height }
+    var desktopWidth: Int { preset.desktopWidth }
+    var desktopHeight: Int { preset.desktopHeight }
     var sizeLabel: String {
         hiDPI ? "\(width)×\(height) 像素 · 桌面 \(desktopWidth)×\(desktopHeight)（2×）" : "\(width)×\(height) 原尺寸桌面"
     }
@@ -89,27 +91,51 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
 
 struct AppConfig: Codable {
     var devices: [DeviceConfig] = []
-    // 暂未列出的设备只保留偏好，不能触发建屏。UU 目前按设备名称识别。
+    // 缺席的设备暂存偏好，同名重新导入后再启用例外。
     var absentDevices: [DeviceConfig]?
     var computerPreset: DisplayPreset?
     var mobilePreset: DisplayPreset?
 
+    var connectionPreset: DisplayPreset?
+    var unmanagedGroups: Set<DeviceGroup>? = []
+
+    var defaultDisplayPreset: DisplayPreset {
+        if let connectionPreset, connectionPreset.isValid { return connectionPreset }
+        return DisplayPreset(width: 3008, height: 1692, hiDPI: false)
+    }
+
     func defaultPreset(for group: DeviceGroup) -> DisplayPreset? {
-        group == .computer ? computerPreset : mobilePreset
+        if unmanagedGroups?.contains(group) == true { return nil }
+        let preset = group == .computer ? computerPreset : mobilePreset
+        return preset ?? defaultDisplayPreset
+    }
+
+    private func effectivePreset(for row: DeviceConfig) -> DisplayPreset? {
+        switch row.policy {
+        case .unmanaged: return nil
+        case .custom: return row.hasSize ? row.preset : nil
+        case .group:
+            guard let preset = defaultPreset(for: row.group), preset.isValid else { return nil }
+            return preset
+        }
+    }
+
+    var hasDisplayExceptions: Bool {
+        let preset = defaultDisplayPreset
+        return devices.contains { effectivePreset(for: $0) != preset }
     }
 
     func resolvedDevice(named name: String?) -> DeviceConfig? {
-        guard var row = devices.first(where: { $0.name == name }) else { return nil }
-        switch row.policy {
-        case .unmanaged: return nil
-        case .custom: return row.hasSize ? row : nil
-        case .group:
-            guard let preset = defaultPreset(for: row.group), preset.isValid else { return nil }
+        if var row = devices.first(where: { $0.name == name }) {
+            guard let preset = effectivePreset(for: row) else { return nil }
             row.width = preset.width
             row.height = preset.height
             row.hiDPI = preset.hiDPI
             return row
         }
+        let preset = defaultDisplayPreset
+        return DeviceConfig(name: name ?? "连接默认", kind: .computer, width: preset.width,
+                            height: preset.height, hiDPI: preset.hiDPI, displayPolicy: .custom)
     }
 
     mutating func importDevices(_ found: [UUDevice]) {
@@ -156,12 +182,30 @@ final class ConfigStore {
         }
     }
 
-    var isConfigured: Bool { !config.devices.isEmpty }
+    var isConfigured: Bool {
+        config.connectionPreset != nil || !config.devices.isEmpty || config.absentDevices?.isEmpty == false
+            || config.computerPreset != nil || config.mobilePreset != nil || config.unmanagedGroups?.isEmpty == false
+    }
 
     init(directory: URL = ConfigStore.dir) {
         url = directory.appendingPathComponent("config.json")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        current = (try? JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: url))) ?? AppConfig()
+        do {
+            var saved = try JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: url))
+            // 旧版的空组预设代表由 UU 决定。保留已跟随这类组的设备的实际行为。
+            if saved.unmanagedGroups == nil {
+                let rows = saved.devices + (saved.absentDevices ?? [])
+                saved.unmanagedGroups = Set(rows.filter { row in
+                    row.policy == .group && (row.group == .computer ? saved.computerPreset : saved.mobilePreset) == nil
+                }.map(\.group))
+            }
+            current = saved
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            current = AppConfig()
+        } catch {
+            // 无法读取已有策略时先暂停，避免误把所有控制端当作默认设备。
+            current = AppConfig(paused: true)
+        }
     }
 
     func persist(_ next: AppConfig) throws {
