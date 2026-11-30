@@ -76,7 +76,10 @@ func CGDisplayIsActive(_ id: CGDirectDisplayID) -> boolean_t {
     if Outputs.unknown.contains(id) { return ~boolean_t(0) }
     return Outputs.active.contains(id) ? 1 : 0
 }
-func CGDisplayIsAsleep(_ id: CGDirectDisplayID) -> boolean_t { Outputs.asleep.contains(id) ? 1 : 0 }
+func CGDisplayIsAsleep(_ id: CGDirectDisplayID) -> boolean_t {
+    if Outputs.unknown.contains(id) { return ~boolean_t(0) }
+    return Outputs.asleep.contains(id) ? 1 : 0
+}
 func CGDisplayIsInHWMirrorSet(_ id: CGDirectDisplayID) -> boolean_t { Outputs.hardwarePrimary[id] == nil ? 0 : 1 }
 func CGDisplayMirrorsDisplay(_ id: CGDirectDisplayID) -> CGDirectDisplayID { Outputs.mirrors[id] ?? kCGNullDirectDisplay }
 func CGDisplayPrimaryDisplay(_ id: CGDirectDisplayID) -> CGDirectDisplayID { Outputs.hardwarePrimary[id] ?? id }
@@ -102,6 +105,15 @@ func CGDisplayPrimaryDisplay(_ id: CGDirectDisplayID) -> CGDirectDisplayID { Out
         precondition(TransactionSimulation.commits == 2 && TransactionSimulation.cancellations == 2)
         print("PASS: display transactions preserve begin/configure/commit errors and cancel only failed transactions")
 
+        precondition(PhysicalDisplays.screensAsleep() == nil)
+        Outputs.online = [72]
+        Outputs.asleep = [72]
+        precondition(PhysicalDisplays.screensAsleep() == true)
+        Outputs.online.insert(3)
+        precondition(PhysicalDisplays.screensAsleep() == false)
+        Outputs.unknown = [3]
+        precondition(PhysicalDisplays.screensAsleep() == nil)
+        Outputs.online = []; Outputs.asleep = []; Outputs.unknown = []
         try checkPhysicalRecovery()
         print("PASS: physical recovery confirms original outputs on a later read, handles mirrored screens, isolates stale IDs and preserves timeouts")
         try checkDiscardedRecovery()

@@ -5,6 +5,8 @@ final class ControllerReadSample {
     let started = ProcessInfo.processInfo.systemUptime
     private(set) var stages: [(ControllerReadTiming.Stage, TimeInterval)] = []
     private(set) var nameRowStarted: TimeInterval?
+    var confirmedNoWindows = false
+    var confirmedNoControllers = false
 
     func recordName(rowStarted: TimeInterval) {
         guard nameRowStarted == nil else { return }

@@ -183,6 +183,32 @@ final class DisplayManager {
 
     // 执行器
     private var busy = false
+    private(set) var screensAsleep = false
+    private(set) var powerGeneration = 0
+    private var needsWakeReadback = false
+    // 只在真实断开且有原屏交接时暂缓自动熄屏，系统端也有截止时间。
+    var holdDisplayAwake: (TimeInterval) -> (() -> Void)? = { _ in nil }
+    private var endDisplayHold: (() -> Void)?
+
+    private func releaseDisplayHold() {
+        endDisplayHold?()
+        endDisplayHold = nil
+    }
+
+    func setScreensAsleep(_ asleep: Bool) {
+        guard screensAsleep != asleep else { return }
+        screensAsleep = asleep
+        powerGeneration += 1
+        if asleep {
+            healthCheckSuccesses = 0
+            releaseDisplayHold()
+        } else {
+            needsWakeReadback = true
+        }
+        Log.info(asleep ? "显示器休眠，保留当前屏幕恢复记录" : "显示器已唤醒，重新核实屏幕状态")
+        kick()
+    }
+
     /// 启动时先把残留状态恢复干净，期间忽略目标设备
     private var recovering = false
     private var waitingForRecoveryRecord = false
@@ -249,6 +275,21 @@ final class DisplayManager {
         return onlineDisplayIDs()?.contains(id) == true
     }
     var isSettled: Bool { !busy }
+    /// 原有布局、虚拟屏和恢复记录全部交还之后，本地显示策略才可开始。
+    var localHandoffFinished: Bool {
+        !busy && !recovering && !wedged && !waitingForRecoveryRecord && desired == nil && vd == nil
+            && retiring.isEmpty && broken.isEmpty && identities?.hasPendingRemoval != true
+            && managedPhysical.isEmpty && displacedOriginals.isEmpty && savedOrigins.isEmpty && !physicalOff
+            && !FileManager.default.fileExists(atPath: markerURL.path)
+    }
+
+    func submitLocalDisplayChange(allowed: @escaping () -> Bool, work: @escaping () -> Bool,
+                                  done: @escaping (Bool) -> Void) {
+        cgQueue.async {
+            let result = DispatchQueue.main.sync(execute: allowed) && work()
+            DispatchQueue.main.async { done(result) }
+        }
+    }
     var physicalOff: Bool { PhysicalDisplays.pending != nil }
     var hasManagedDisplaysToRestore: Bool {
         if physicalOff { return true }
@@ -286,6 +327,7 @@ final class DisplayManager {
     // MARK: - 对外接口：只改目标状态
 
     func create(_ cfg: DeviceConfig) {
+        releaseDisplayHold()
         shutdownFinished = false
         nativeHandoff = nil
         if desired == nil {
@@ -308,7 +350,7 @@ final class DisplayManager {
         kick()
     }
 
-    func remove(endingSession: Bool = true, completion: (() -> Void)? = nil) {
+    func remove(endingSession: Bool = true, forRemoteDisconnect: Bool = false, completion: (() -> Void)? = nil) {
         if waitingForRecoveryRecord, let completion {
             desired = nil
             shutdownFinished = true
@@ -316,6 +358,9 @@ final class DisplayManager {
             return
         }
         if desired != nil {
+            if forRemoteDisconnect, !screensAsleep, !wedged, vd != nil, hasManagedDisplaysToRestore, endDisplayHold == nil {
+                endDisplayHold = holdDisplayAwake(Self.nativeReleaseWaitLimit)
+            }
             if (mainSet || vd.map { PhysicalDisplays.canPresent($0.displayID) } == true), !physicalOverride, shouldDisablePhysical() {
                 observeOfflineAttachments()
             }
@@ -341,7 +386,7 @@ final class DisplayManager {
     func disablePhysicalIfNeeded() {
         physicalOverride = false
         physicalRestoreRequested = false
-        if registeredBeforeExclusive == nil, vd != nil { registeredBeforeExclusive = captureRegisteredDisplays() }
+        if !screensAsleep, registeredBeforeExclusive == nil, vd != nil { registeredBeforeExclusive = captureRegisteredDisplays() }
         expectsPhysicalRecord = false
         disableAttempts.removeAll()
         kick()
@@ -381,6 +426,10 @@ final class DisplayManager {
 
     /// 启动时：读回上次未收尾的布局记录；残留的物理屏禁用记录由执行器按「目标=无」自动恢复
     func recoverIfNeeded() {
+        if screensAsleep {
+            waitingForRecoveryRecord = true
+            return
+        }
         var current: SessionRecord?
         guard Self.currentSession(at: markerURL, waitForLock: true, record: &current) == .success else {
             // 不把待迁移的旧账本解释成目前的硬件。启动恢复完成前保留新连接的目标。
@@ -577,26 +626,30 @@ final class DisplayManager {
     /// 在 cgQueue 执行配置事务，回到主线程后进入稳定等待；事务超时则进入保护状态
     private func runCG(settle: TimeInterval, after: ((CGError) -> Void)? = nil, _ work: @escaping () -> CGError) {
         busy = true
+        let generation = powerGeneration
         cgQueue.async {
             let err = work()
             DispatchQueue.main.async {
-                if err == .cannotComplete || err.rawValue == 1014 { self.enterWedged(err) }
-                after?(err)
+                if err == .cannotComplete || err.rawValue == 1014 {
+                    self.enterWedged(err, currentPower: generation == self.powerGeneration)
+                }
+                if generation == self.powerGeneration { after?(err) }
                 self.finish(settle: settle)
             }
         }
     }
 
-    private func enterWedged(_ err: CGError) {
+    private func enterWedged(_ err: CGError, currentPower: Bool) {
         guard !wedged else { return }
         wedged = true
+        releaseDisplayHold()
         nativeHandoff = nil
         modeCheck = nil
         healthCheckDelay = 30
         healthCheckSuccesses = 0
         nextHealthCheckAt = now().addingTimeInterval(healthCheckDelay)
         nextPhysicalRestoreAt = .distantPast
-        recoveryNeedsRestart = automaticRecoveryAttempts >= 2
+        recoveryNeedsRestart = currentPower && automaticRecoveryAttempts >= 2
         Log.info("⛔️ 显示配置超时（CGError=\(err.rawValue)），暂停屏幕调整；稍后检查系统是否恢复")
         if recoveryNeedsRestart {
             Log.info("自动恢复后屏幕调整再次超时，停止继续自动恢复；请退出并重新打开应用，持续失败时再注销或重启 Mac")
@@ -651,6 +704,7 @@ final class DisplayManager {
                     self.automaticRecoveryAttempts += 1
                     self.wedged = false
                     self.recovering = true
+                    self.nextPhysicalRestoreAt = .distantPast
                     self.failedCfg = nil
                     Log.info("✅ 显示配置服务连续两次响应，先恢复残留布局，再应用当前连接配置")
                     self.onChange?()
@@ -717,7 +771,7 @@ final class DisplayManager {
     }
 
     private func observeOfflineAttachments() {
-        guard let baseline = registeredBeforeExclusive, let registered = PhysicalDisplays.registeredDisplayIDs(),
+        guard !screensAsleep, let baseline = registeredBeforeExclusive, let registered = PhysicalDisplays.registeredDisplayIDs(),
               let online = onlineDisplayIDs() else { return }
         let physical = registered.filter(VirtualDisplayIdentityPool.isPhysicalCandidate)
         let lost = newlyAttachedOffline.subtracting(physical).subtracting(managedPhysical).filter { id in
@@ -871,6 +925,35 @@ final class DisplayManager {
 
     private func step() {
         guard !busy, !shutdownFinished else { return }
+        if screensAsleep {
+            if let done = shutdownCompletion {
+                shutdownCompletion = nil
+                shutdownFinished = true
+                done()
+            }
+            return
+        }
+        if needsWakeReadback {
+            needsWakeReadback = false
+            // 在途事务返回后再消费唤醒事件，旧回调不能重新推迟检查。
+            nextHealthCheckAt = .distantPast
+            nextPhysicalRestoreAt = .distantPast
+            layoutRestoreRetryAt = .distantPast
+            healthCheckDelay = 30
+            healthCheckSuccesses = 0
+            physicalRestoreStartedAt = nil
+            releaseWaitStart = nil
+            if nativeHandoff != nil { nativeHandoff = NativeHandoff(disconnectedAt: now()) }
+            outputSince.removeAll()
+            submittedFromOrigin.removeAll()
+            modeCheck = nil
+            verifyingInitialMode = false
+            waitOnlineTries = 0
+            if let id = activeDisplayID, let current {
+                mainSet = CGMainDisplayID() == id && PhysicalDisplays.canPresent(id) && VirtualDesktopMode.matches(id, current)
+            }
+            if waitingForRecoveryRecord { return recoverIfNeeded() }
+        }
         let onlineIDs = onlineDisplayIDs()
         if desired == nil || recovering, let onlineIDs { finishStartupObservation(online: Set(onlineIDs)) }
         var recorded = Set(PhysicalDisplays.pending ?? [])
@@ -1054,6 +1137,7 @@ final class DisplayManager {
                     return finish(settle: 0.5)
                 }
             }
+            releaseDisplayHold()
             if recovering {
                 recovering = false
                 if pending.isEmpty { Log.info("残留状态已恢复") }
@@ -1209,12 +1293,13 @@ final class DisplayManager {
                     nextIdentityWriteAt = .distantPast
                     for target in physical { disableAttempts[target, default: []].append(time) }
                     let extending = expectsPhysicalRecord
+                    // 提交后可能立即休眠。唤醒时即使回调已过期，仍能识别守护助手已开始恢复。
+                    expectsPhysicalRecord = true
                     // 保留用户主动选择的模式；只保护本次事务开始时已经匹配的配置。
                     let matchedBeforeDisable = VirtualDesktopMode.matches(id, want)
                     return runCG(settle: 0.25, after: { [weak self] error in
-                        if let self, self.desired != nil, !self.physicalOverride, self.shouldDisablePhysical(),
-                           error == .success || self.physicalOff {
-                            self.expectsPhysicalRecord = true
+                        if let self, self.desired != nil, !self.physicalOverride, self.shouldDisablePhysical() {
+                            self.expectsPhysicalRecord = extending || error == .success || self.physicalOff
                             let accepted = Set(physical).intersection(PhysicalDisplays.pending ?? [])
                             if !self.wedged, !accepted.isEmpty, matchedBeforeDisable, self.modeCheck == nil, Self.same(self.desired, want) {
                                 self.modeCheck = TopologyModeCheck(expectedOffline: accepted, deadline: self.now().addingTimeInterval(8))

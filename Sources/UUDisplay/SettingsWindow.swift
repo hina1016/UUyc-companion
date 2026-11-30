@@ -17,6 +17,8 @@ final class SettingsModel: ObservableObject {
     @Published var expanded: SettingsPane?
     @Published var autoVirtual: Bool
     @Published var disablePhysical: Bool
+    @Published var headlessOn = false
+    @Published var headlessConfiguration = ""
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
     @Published var loginError: String?
     @Published var watchdogEnabled: Bool
@@ -30,6 +32,10 @@ final class SettingsModel: ObservableObject {
     let devices = WizardModel()
     var onConfigChanged: ((AppConfig) -> Void)?
     var setDisablePhysical: ((Bool) -> Void)?
+    var headlessEnabled: (() -> Bool)?
+    var headlessSummary: (() -> String)?
+    var setHeadlessEnabled: ((Bool) -> Void)?
+    var rememberHeadlessDisplay: (() -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
     var hasManagedDisplaysToRestore: (() -> Bool)?
@@ -49,7 +55,7 @@ final class SettingsModel: ObservableObject {
         devices.onSaved = { [weak self] previous in self?.devicesSaved(previous: previous) }
     }
 
-    var fallbackAvailable: Bool { autoVirtual && disablePhysical }
+    var fallbackAvailable: Bool { autoVirtual && (disablePhysical || headlessOn) }
 
     func start() {
         refresh()
@@ -59,6 +65,7 @@ final class SettingsModel: ObservableObject {
     func stop() { timer?.invalidate() }
 
     func refresh() {
+        refreshHeadless()
         if let audioRecoveryStatus { audioRecovery = audioRecoveryStatus() }
         if let audioCaptureStatus { audioCapture = audioCaptureStatus() }
         let running = Watchdog.isRunning
@@ -67,6 +74,11 @@ final class SettingsModel: ObservableObject {
         if off != physicalOff { physicalOff = off }
         let login = SMAppService.mainApp.status == .enabled
         if login != launchAtLogin { launchAtLogin = login }
+    }
+
+    func refreshHeadless() {
+        if let enabled = headlessEnabled?(), headlessOn != enabled { headlessOn = enabled }
+        if let summary = headlessSummary?(), headlessConfiguration != summary { headlessConfiguration = summary }
     }
 
     /// 点同一个按钮再次收起；兜底面板只在开启软关闭后可展开
@@ -106,7 +118,7 @@ final class SettingsModel: ObservableObject {
         disablePhysical = on
         setDisablePhysical?(on)
         Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
-        if !on && expanded == .fallback { withAnimation { expanded = nil } }
+        if !fallbackAvailable && expanded == .fallback { withAnimation { expanded = nil } }
     }
 
     /// 只有在这里开启，看门狗才会安装为 LaunchAgent 并加载；关闭即卸载
@@ -279,7 +291,7 @@ private struct FlowNode<Icon: View>: View {
 
 // MARK: - 展开面板
 
-/// 被控制端：开机启动 / 自动启动虚拟屏 / 自动软关闭物理屏
+/// 被控制端：本机的启动、远程显示与断开后恢复设置
 struct ControlledPanel: View {
     @ObservedObject var model: SettingsModel
 
@@ -290,7 +302,7 @@ struct ControlledPanel: View {
                 Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
-            Toggle("", isOn: isOn).toggleStyle(.switch).labelsHidden().disabled(!enabled)
+            Toggle(title, isOn: isOn).toggleStyle(.switch).labelsHidden().disabled(!enabled)
         }
     }
 
@@ -314,6 +326,31 @@ struct ControlledPanel: View {
                 enabled: model.autoVirtual)
             if !model.autoVirtual {
                 Text("要先打开「自动准备虚拟屏」。").font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
+                row("无头骑士", "远控断开或本地唤醒后恢复外屏设置。桌面解锁、外屏输出稳定后，停用 MacBook 内屏。",
+                    isOn: Binding(get: { model.headlessOn }, set: { on in
+                        model.setHeadlessEnabled?(on)
+                        model.refreshHeadless()
+                    }), enabled: model.autoVirtual || model.headlessOn)
+                if model.headlessOn {
+                    HStack(alignment: .firstTextBaseline, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("外接显示器设置").font(.subheadline.weight(.medium))
+                            Text(model.headlessConfiguration.isEmpty ? "尚未记住外接显示器设置。" : model.headlessConfiguration)
+                                .font(.callout).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 12)
+                        Button("记住当前外屏设置") {
+                            model.rememberHeadlessDisplay?()
+                            model.refreshHeadless()
+                        }
+                        .disabled(!model.autoVirtual)
+                        .help("记住当前设为主屏的外接显示器。仅连接一块外屏时，直接记住这块屏幕。")
+                    }
+                }
             }
             Divider()
             VStack(alignment: .leading, spacing: 8) {
@@ -452,7 +489,12 @@ struct SettingsView: View {
                        savedHint: model.savedHint)
                 .frame(height: 500)
         case .controlled:
-            ControlledPanel(model: model)
+            if forRender {
+                ControlledPanel(model: model)
+            } else {
+                ScrollView { ControlledPanel(model: model) }
+                    .frame(height: min(450, max(180, (NSScreen.main?.visibleFrame.height ?? 850) - 400)))
+            }
         case .fallback:
             if forRender {
                 FallbackPanel(model: model)
@@ -480,7 +522,7 @@ struct SettingsView: View {
                 DashedConnector(label: "只保留虚拟屏时")
                 FlowNode(caption: "万一物理屏没恢复", buttonTitle: "恢复兜底",
                          enabled: model.fallbackAvailable, selected: model.expanded == .fallback,
-                         hint: model.fallbackAvailable ? nil : "先在「设置被控端」里打开「远程时关闭除虚拟屏之外的所有屏幕」",
+                         hint: model.fallbackAvailable ? nil : "先开启自动准备虚拟屏，并开启远程关屏或无头骑士。",
                          action: { model.toggle(.fallback) }) {
                     Image(systemName: "lifepreserver")
                 }
@@ -542,6 +584,10 @@ final class SettingsWindowController {
     var openTour: (() -> Void)?
     var onConfigChanged: ((AppConfig) -> Void)?
     var setDisablePhysical: ((Bool) -> Void)?
+    var headlessEnabled: (() -> Bool)?
+    var headlessSummary: (() -> String)?
+    var setHeadlessEnabled: ((Bool) -> Void)?
+    var rememberHeadlessDisplay: (() -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
     var hasManagedDisplaysToRestore: (() -> Bool)?
@@ -559,10 +605,13 @@ final class SettingsWindowController {
             return
         }
         let model = SettingsModel()
-        model.expanded = (pane == .fallback && !model.fallbackAvailable) ? nil : pane
         model.onConfigChanged = onConfigChanged
         model.devices.load()
         model.setDisablePhysical = setDisablePhysical
+        model.headlessEnabled = headlessEnabled
+        model.headlessSummary = headlessSummary
+        model.setHeadlessEnabled = setHeadlessEnabled
+        model.rememberHeadlessDisplay = rememberHeadlessDisplay
         model.setPaused = setPaused
         model.restorePhysical = restorePhysical
         model.hasManagedDisplaysToRestore = hasManagedDisplaysToRestore
@@ -573,6 +622,7 @@ final class SettingsWindowController {
         model.openPermissions = openPermissions
         model.openTour = openTour
         model.start()
+        model.expanded = (pane == .fallback && !model.fallbackAvailable) ? nil : pane
         self.model = model
         // 用 NSHostingController 作为内容控制器：窗口尺寸随 SwiftUI 内容（展开/收起）自动调整。
         // 注意：直接给 NSHostingView 设 sizingOptions = .preferredContentSize 会让窗口初始尺寸为 0×0（看不见）
@@ -602,6 +652,7 @@ final class SettingsWindowController {
             ("collapsed-physical-on", nil, true, false),
             ("controller", .controller, false, false),
             ("controlled", .controlled, true, false),
+            ("controlled-headless", .controlled, true, false),
             ("controlled-audio-disconnect", .controlled, true, false),
             ("controlled-audio-reconnect", .controlled, true, false),
             ("fallback", .fallback, true, true),
@@ -614,7 +665,10 @@ final class SettingsWindowController {
             model.watchdogRunning = false
             model.expanded = pane
             model.audioRecovery.available = physical
-            if name == "controlled-audio-disconnect" {
+            if name == "controlled-headless" {
+                model.headlessOn = true
+                model.headlessConfiguration = "外接显示器 · 3840 × 2160 · 60 Hz"
+            } else if name == "controlled-audio-disconnect" {
                 model.audioRecovery = AudioRecoveryStatus(remainingSeconds: 15)
             } else if name == "controlled-audio-reconnect" {
                 model.audioRecovery = AudioRecoveryStatus(remainingSeconds: 10, waitingForReconnect: true)

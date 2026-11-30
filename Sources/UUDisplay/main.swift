@@ -10,6 +10,7 @@
 //      UUDisplay --render-about <png>            渲染「关于」窗口
 import AppKit
 import Carbon.HIToolbox
+import IOKit.pwr_mgt
 import PermissionFlow
 import ServiceManagement
 import SwiftUI
@@ -39,6 +40,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var demoController: PermissionFlowController?
     private var terminating = false
+    private lazy var headless = HeadlessController(directory: ConfigStore.dir, context: { [weak self] in
+        self?.headlessContext() ?? .settling
+    }, submit: coordinator.display.submitLocalDisplayChange)
+
+    private func headlessContext(confirmingLocal: Bool = false) -> HeadlessContext {
+        if coordinator.display.screensAsleep { return .asleep }
+        if coordinator.connected || coordinator.holdingAudioReconnect || UUMonitor.overlayPresent() { return .remote }
+        guard !terminating, !ConfigStore.shared.config.paused,
+              coordinator.display.localHandoffFinished, UUReader.isTrusted,
+              confirmingLocal || coordinator.monitor.observedLocalSession || UUSessionPower.clientAndServerStopped else { return .settling }
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session["kCGSSessionOnConsoleKey"] as? Bool == true else { return .settling }
+        return session["CGSSessionScreenIsLocked"] as? Bool == true ? .locked : .local
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         Log.info("启动 UUDisplay，辅助功能权限：\(UUReader.isTrusted)")
@@ -49,7 +64,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) }
         settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) }
         settings.restorePhysical = { [weak self] in self?.coordinator.restorePhysical() }
-        settings.hasManagedDisplaysToRestore = { [weak self] in self?.coordinator.display.hasManagedDisplaysToRestore ?? false }
+        settings.hasManagedDisplaysToRestore = { [weak self] in
+            self?.coordinator.display.hasManagedDisplaysToRestore == true || self?.headless.canRestore == true
+        }
+        settings.headlessEnabled = { [weak self] in self?.headless.enabled == true }
+        settings.headlessSummary = { [weak self] in self?.headless.summary ?? "" }
+        settings.setHeadlessEnabled = { [weak self] on in
+            guard let self else { return }
+            self.headless.setEnabled(on, captureContext: self.headlessContext(confirmingLocal: true))
+        }
+        settings.rememberHeadlessDisplay = { [weak self] in
+            guard let self else { return }
+            self.headless.remember(captureContext: self.headlessContext(confirmingLocal: true))
+        }
+        coordinator.onRemoteBegan = { [weak self] in self?.headless.connected() }
+        coordinator.onRemoteEnded = { [weak self] in self?.headless.disconnected() }
+        coordinator.onRestoreLocalDisplays = { [weak self] in self?.headless.manualRestore() }
         settings.beginAudioRecovery = { [weak self] in self?.coordinator.requestAudioRecovery() }
         settings.audioRecoveryStatus = { [weak self] in self?.coordinator.audioRecoveryStatus ?? AudioRecoveryStatus() }
         settings.audioCaptureStatus = { [weak self] in self?.coordinator.audioCaptureStatus ?? AudioCaptureStatus() }
@@ -121,7 +151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Heartbeat.beatApp(connected: coordinator.connected)
         let heartbeat = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            MainActor.assumeIsolated { Heartbeat.beatApp(connected: self.coordinator.connected) }
+            MainActor.assumeIsolated {
+                Heartbeat.beatApp(connected: self.coordinator.connected)
+                self.headless.tick()
+            }
         }
         heartbeatTimer = heartbeat
         // 阅读操作指引或打开菜单时仍保持心跳，避免守护助手误判主程序卡住。
@@ -161,6 +194,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let power = NSWorkspace.shared.notificationCenter
+        power.addObserver(self, selector: #selector(screensChanged(_:)), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        power.addObserver(self, selector: #selector(screensChanged(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        coordinator.display.setScreensAsleep(PhysicalDisplays.screensAsleep() == true)
+        coordinator.display.holdDisplayAwake = { seconds in
+            var id: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithDescription(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                "UU远程伴侣：恢复实体屏" as CFString, nil, nil, nil, seconds, nil, &id)
+            guard result == kIOReturnSuccess else { return nil }
+            return { _ = IOPMAssertionRelease(id) }
+        }
         registerWatchdog()
         coordinator.start()
         // 首次启动先看功能导览；缺权限再走授权引导，完成（或稍后再说）后进入设备配置
@@ -182,6 +226,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func screensChanged(_ note: Notification) {
+        let asleep = note.name == NSWorkspace.screensDidSleepNotification
+        coordinator.display.setScreensAsleep(asleep)
+        if !asleep, !coordinator.connected { headless.wake() }
+    }
+
     /// 退出前异步收尾（恢复物理屏、移除虚拟屏、还原布局）。
     /// 注意：.terminateLater 期间主队列的延时任务不会执行，收尾会卡住；
     /// 先取消本次退出，等收尾完成；超时预算包含实体屏唤醒、虚拟屏撤销和布局还原。
@@ -195,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Log.info("退出 UUDisplay")
             NSApp.terminate(nil)
         }
-        coordinator.shutdown(completion: finish)
+        coordinator.shutdown { [weak self] in self?.headless.shutdown(finish) }
         DispatchQueue.main.asyncAfter(deadline: .now() + DisplayManager.releaseWaitLimit + 8) { finish() }
         return .terminateCancel
     }

@@ -8,7 +8,7 @@
 
 远程画面铺满控制设备的屏幕。可选在连接期间关闭其他屏幕，让 Dock 栏和窗口留在虚拟屏上，断开后自动恢复实体屏和原有排列。
 
-[![维护版本](https://img.shields.io/badge/release-1.1.8-blue)](https://github.com/hina1016/UUyc-companion/releases)
+[![维护版本](https://img.shields.io/badge/release-1.1.9-blue)](https://github.com/hina1016/UUyc-companion/releases)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-%E6%94%AF%E6%8C%81-success)
 [![许可证 MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-green)](LICENSE)
@@ -19,7 +19,7 @@
 
 ---
 
-本仓库基于 [r0n9 的维护版](https://github.com/r0n9/UUyc-companion) 和 [AoyamaShou 的原项目](https://github.com/aoyamashou/UUyc-companion)。**1.1.8** 修复了断开远控后有线屏停在「从菜单中选择镜像或扩展显示器」的问题，并支持恢复远控期间新接入的屏幕。原作者与开源组件的致谢保留在“关于”窗口及许可证中。
+本仓库基于 [r0n9 的维护版](https://github.com/r0n9/UUyc-companion) 和 [AoyamaShou 的原项目](https://github.com/aoyamashou/UUyc-companion)。**1.1.9** 修复了手机连入并切屏时可能误报断开的问题，新增可选的「无头骑士」。在使用有线外屏的 MacBook 上，远控结束并解锁后，可自动恢复已保存的外屏模式并停用内屏。原作者与开源组件的致谢保留在“关于”窗口及许可证中。
 
 ## 为什么需要它
 
@@ -72,7 +72,7 @@ UU远程 的 Mac 被控端没有 Windows 版那样的「超级屏」（虚拟屏
 
 ## 下载
 
-前往本仓库的 **[Releases 页面](https://github.com/hina1016/UUyc-companion/releases)**，下载 `UUyc-companion-1.1.8.dmg`。
+前往本仓库的 **[Releases 页面](https://github.com/hina1016/UUyc-companion/releases)**，下载 `UUyc-companion-1.1.9.dmg`。
 
 ## 安装
 
@@ -164,7 +164,8 @@ xattr -dr com.apple.quarantine "/Applications/UUyc companion.app"
 
 - **控制端设置**：导入设备，编辑组默认分辨率、桌面缩放或单台设置
 - **设置被控端**：开机启动、自动准备虚拟屏、远程时关闭除虚拟屏之外的所有屏幕
-- **恢复兜底**：打开「远程时关闭除虚拟屏之外的所有屏幕」后才能点，可以在这里打开守护助手
+- **无头骑士**：适合使用外接屏的 MacBook。UU 断开后，在本地调好有线外屏的分辨率、缩放和刷新率，到「设置被控端」开启「无头骑士」。以后换屏或调整显示模式，点「记住当前外屏设置」即可按屏分别保存。[设置、恢复与验证](docs/HEADLESS.md)
+- **恢复兜底**：开启自动准备虚拟屏，并启用远程关屏或无头骑士后，可以在这里打开守护助手
 - 下方按钮：立即恢复所有屏幕、权限设置、功能介绍、快速上手、关于 UU远程伴侣、完全退出
 
 ### 仅保留虚拟屏时没有远程声音
@@ -299,7 +300,7 @@ cd UUyc-companion && SIGN_IDENTITY=- scripts/build-app.sh
 
 制作拖拽安装 DMG：运行 `SIGN_IDENTITY=- scripts/build-dmg.sh`，脚本会重新编译应用并生成 `dist/UUyc-companion-<版本号>.dmg`，包含应用、Applications 快捷入口和安装说明。
 
-本地默认版本为 `1.1.8`。macOS 标准版本字段保存数字版本，完整发布标识保存在 `UUDisplayReleaseVersion` 并显示于“关于”窗口。
+本地默认版本为 `1.1.9`。macOS 标准版本字段保存数字版本，完整发布标识保存在 `UUDisplayReleaseVersion` 并显示于“关于”窗口。
 
 ### 标签自动发布
 
@@ -319,7 +320,7 @@ git push origin v1.1.5-r0n9
 <details>
 <summary><b>工作原理</b></summary>
 
-- **检测连接**时，伴侣会结合 UU 的覆盖窗口和「本机被控中」设备表判断远程会话状态。
+- **检测连接**时，伴侣会结合 UU 的覆盖窗口和「本机被控中」设备表判断远程会话状态。已识别的会话还会核对 UU 被控服务的防熄屏断言，让控制端断开后仍能在 UU 运行时恢复本地外屏。[断开判定与恢复](docs/HEADLESS.md)
 - **识别设备**：通过 macOS 辅助功能接口读取 UU远程 窗口里「本机被控中」显示的设备名称
 - **虚拟屏幕**：用 CoreGraphics 未公开的 `CGVirtualDisplay` 创建一块指定分辨率的高清屏幕，并设为主屏幕
 - **关闭其他屏幕**：用未公开的 `CGSConfigureDisplayEnabled` 停用其他显示器的桌面输出，停用前记录待恢复的屏幕。外接屏是否进入待机由显示器自身决定

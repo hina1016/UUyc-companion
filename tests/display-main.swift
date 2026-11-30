@@ -191,7 +191,7 @@ private final class Driver {
         if let index = tasks.indices.min(by: { tasks[$0].0 < tasks[$1].0 }) {
             if !manager.isSettled && tasks[index].0 - DisplaySimulation.time > 1.5 { return }
             let (time, work) = tasks.remove(at: index)
-            DisplaySimulation.advance(to: time)
+            DisplaySimulation.advance(to: max(time, DisplaySimulation.time))
             work()
         } else {
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
@@ -280,6 +280,7 @@ private final class Driver {
             let originalOrigin = CGDisplayBounds(1).origin
             waking.manager.create(a)
             waking.settle()
+            precondition(!waking.manager.localHandoffFinished, "远程屏已稳定时仍由远程会话持有，不能启动本地策略")
             let heldDuringWake = waking.manager.activeDisplayID!
             precondition(waking.manager.onlyVirtualDisplaysOnline == disablePhysical)
             PhysicalDisplays.unavailableTarget = 1
@@ -288,11 +289,13 @@ private final class Driver {
             waking.manager.remove { disconnected = true }
             waking.until { !DisplaySimulation.live.contains(heldDuringWake) || DisplaySimulation.time >= wakeTime }
             precondition(DisplaySimulation.online.contains(1) && !PhysicalDisplays.canPresent(1))
+            precondition(!waking.manager.localHandoffFinished, "实体屏上线但画面未就绪，不能把桌面交给本地策略")
             precondition(DisplaySimulation.live.contains(heldDuringWake) && !disconnected,
                          "断开时实体屏已上线但尚不能显示，提前释放了唯一可用的虚拟屏")
             PhysicalDisplays.unavailableTarget = nil
             waking.until { disconnected }
             precondition(DisplaySimulation.live.isEmpty && DisplaySimulation.online == [1] && PhysicalDisplays.canPresent(1))
+            precondition(waking.manager.localHandoffFinished, "实体屏恢复且虚拟屏撤下后仍未交还本地策略")
             precondition(CGDisplayBounds(1).origin == originalOrigin)
         }
 
@@ -1421,6 +1424,87 @@ private final class Driver {
         let confirmationGap = ConfigurationSimulation.transactions[timerChecks + 1].time - ConfigurationSimulation.transactions[timerChecks].time
         precondition(confirmationGap >= 5 && confirmationGap < 10, "Stale backoff timer delayed health confirmation")
         ConfigurationSimulation.origins[1] = .zero
+
+        // 真实顺序：断开、启用实体屏的事务在途、锁屏休眠、数分钟后重连并唤醒。
+        let power = Driver(directory: directory)
+        power.manager.shouldDisablePhysical = { true }
+        power.manager.create(a)
+        power.settle()
+        let held = power.manager.activeDisplayID!
+        var holds = 0
+        power.manager.holdDisplayAwake = { seconds in
+            precondition(seconds == DisplayManager.nativeReleaseWaitLimit)
+            holds += 1
+            return { holds -= 1 }
+        }
+        PhysicalDisplays.restoreError = CGError(rawValue: 1014)!
+        power.manager.remove(forRemoteDisconnect: true)
+        precondition(holds == 1)
+        power.manager.setScreensAsleep(true)
+        power.settle()
+        precondition(power.manager.wedged && holds == 0 && PhysicalDisplays.pending == [1])
+        let attemptsWhileAsleep = PhysicalDisplays.restoreAttempts.count
+        let checksWhileAsleep = ConfigurationSimulation.transactions.count
+        power.manager.create(a)
+        for _ in 0..<4 { power.tick() }
+        precondition(PhysicalDisplays.restoreAttempts.count == attemptsWhileAsleep && ConfigurationSimulation.transactions.count == checksWhileAsleep)
+        precondition(DisplaySimulation.live == [held])
+        DisplaySimulation.advance(to: DisplaySimulation.time + 600)
+        PhysicalDisplays.restoreError = .success
+        ConfigurationSimulation.response = .success
+        DisplaySimulation.online.insert(1)
+        let wokeAt = DisplaySimulation.time
+        power.manager.setScreensAsleep(false)
+        power.manager.setScreensAsleep(false)
+        power.until { !power.manager.wedged && power.manager.onlyVirtualDisplaysOnline && power.manager.isSettled }
+        let wakeChecks = ConfigurationSimulation.transactions.dropFirst(checksWhileAsleep)
+        precondition(wakeChecks.count >= 2 && wakeChecks.first!.time - wokeAt < 5)
+        precondition(wakeChecks.dropFirst().first!.time - wakeChecks.first!.time >= 5)
+        precondition(DisplaySimulation.time - wokeAt < 30 && PhysicalDisplays.pending == [1])
+        power.disconnect()
+
+        // 即使没有 1014，睡眠时间也不能耗掉实体屏的恢复窗口。
+        let ordinary = Driver(directory: directory)
+        ordinary.manager.shouldDisablePhysical = { true }
+        ordinary.manager.create(a)
+        ordinary.settle()
+        let ordinaryID = ordinary.manager.activeDisplayID!
+        ordinary.manager.setScreensAsleep(true)
+        ordinary.manager.remove(forRemoteDisconnect: true)
+        let previousSubmissions = PhysicalDisplays.enableSubmissions.count
+        DisplaySimulation.advance(to: DisplaySimulation.time + 600)
+        ordinary.manager.setScreensAsleep(false)
+        ordinary.until { PhysicalDisplays.enableSubmissions.count > previousSubmissions }
+        precondition(DisplaySimulation.live.contains(ordinaryID), "实体屏在撤虚拟屏前必须获准恢复")
+        ordinary.disconnect()
+
+        // 相同配置复用旧虚拟屏时，唤醒后须先纠正系统选回的实体主屏，再关闭它。
+        let reuse = Driver(directory: directory)
+        reuse.manager.shouldDisablePhysical = { true }
+        reuse.manager.create(a)
+        reuse.settle()
+        let reusedID = reuse.manager.activeDisplayID!
+        reuse.manager.setScreensAsleep(true)
+        reuse.manager.remove(forRemoteDisconnect: true)
+        reuse.manager.create(a)
+        DisplaySimulation.online.insert(1)
+        ConfigurationSimulation.mainDisplay = 1
+        ConfigurationSimulation.origins[1] = .zero
+        ConfigurationSimulation.origins[reusedID] = CGPoint(x: 1200, y: 0)
+        PhysicalDisplays.beforeDisable = { precondition(CGMainDisplayID() == reusedID) }
+        reuse.manager.setScreensAsleep(false)
+        reuse.until { reuse.manager.onlyVirtualDisplaysOnline && reuse.manager.isSettled }
+        precondition(reuse.manager.activeDisplayID == reusedID)
+        PhysicalDisplays.beforeDisable = nil
+        reuse.disconnect()
+
+        let asleepExit = try recoveryDriver("sleep-exit", origin: [0, 0])
+        asleepExit.manager.setScreensAsleep(true)
+        asleepExit.manager.recoverIfNeeded()
+        var exitedAsleep = false
+        asleepExit.manager.remove { exitedAsleep = true }
+        precondition(exitedAsleep && FileManager.default.fileExists(atPath: asleepExit.directory.appendingPathComponent("session.json").path))
+        print("PASS: display sleep pauses recovery, wake bypasses stale backoff with two checks, sleep preserves handoff and shutdown records")
 
         // 相同布局检查成功不代表真正切屏一定成功；反复失败时最多自动恢复两轮。
         let boundedDriver = try recoveryDriver("bounded-recovery", origin: [80, 40])

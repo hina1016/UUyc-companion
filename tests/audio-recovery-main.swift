@@ -6,7 +6,7 @@ enum PhysicalDisplays { static var available = true }
 final class OfflineDisplayRecovery {
     static var interaction: ((UInt32) -> Void)?
     static var whileDisconnected: (() -> Bool)?
-    func request(_ ids: [UInt32], disconnectGeneration: Int, onInteraction: @escaping (UInt32) -> Void,
+    func request(_ ids: [UInt32], disconnectGeneration: Int, powerGeneration: Int, onInteraction: @escaping (UInt32) -> Void,
                  whileDisconnected: @escaping () -> Bool) {
         Self.interaction = onInteraction
         Self.whileDisconnected = whileDisconnected
@@ -61,6 +61,8 @@ final class UUMonitor {
     }
 }
 final class DisplayManager {
+    var powerGeneration = 0
+    var screensAsleep = false
     var onChange: (() -> Void)?
     var recoverOfflineDisplays: ([UInt32]) -> Void = { _ in }
     var nativeRecoveryTargets: [UInt32] = []
@@ -96,7 +98,7 @@ final class DisplayManager {
         physicalOff = shouldDisablePhysical()
         onChange?()
     }
-    func remove(endingSession: Bool = true, completion: (() -> Void)? = nil) {
+    func remove(endingSession: Bool = true, forRemoteDisconnect: Bool = false, completion: (() -> Void)? = nil) {
         removals += 1
         queued = nil
         current = nil
@@ -227,6 +229,14 @@ private final class Fixture {
         restarted.monitor.hasConfirmedIdle = true
         restarted.display.recoverOfflineDisplays([41, 87])
         precondition(OfflineDisplayRecovery.whileDisconnected?() == true, "重启后读到空的被控表格仍未获准恢复原屏")
+        let beforeSleep = OfflineDisplayRecovery.whileDisconnected
+        restarted.display.screensAsleep = true
+        restarted.display.powerGeneration += 1
+        precondition(beforeSleep?() == false)
+        restarted.display.screensAsleep = false
+        restarted.display.powerGeneration += 1
+        precondition(beforeSleep?() == false)
+        restarted.display.recoverOfflineDisplays([41, 87])
         let startupRecovery = OfflineDisplayRecovery.whileDisconnected
         restarted.monitor.connected = true
         precondition(startupRecovery?() == false)
@@ -383,6 +393,9 @@ private final class Fixture {
         changedDuringGuide.shutdown {}
 
         let reconnect = try Fixture(directory: root)
+        var remoteEvents: [String] = []
+        reconnect.coordinator.onRemoteBegan = { remoteEvents.append("began") }
+        reconnect.coordinator.onRemoteEnded = { remoteEvents.append("ended") }
         reconnect.arm()
         precondition(reconnect.coordinator.audioRecoveryStatus.instruction?.contains("第 1 步") == true)
         let original = reconnect.coordinator.display.activeDisplayID
@@ -394,11 +407,14 @@ private final class Fixture {
         precondition(reconnect.window.lease == lease && reconnect.window.remainingSeconds == 12)
         reconnect.disconnect()
         precondition(reconnect.coordinator.display.removals == 0 && reconnect.coordinator.display.physicalOff)
+        precondition(remoteEvents == ["ended"] && reconnect.coordinator.holdingAudioReconnect,
+                     "声音恢复保留屏幕时仍须报告一次断开，并阻止本地策略接管")
         precondition(reconnect.coordinator.audioRecoveryStatus.waitingForReconnect)
         precondition(reconnect.coordinator.audioRecoveryStatus.instruction?.contains("第 2 步") == true)
         reconnect.clock.advance(3)
         reconnect.connect("iPad")
         precondition(reconnect.coordinator.display.activeDisplayID == original && reconnect.coordinator.display.creations == 1)
+        precondition(remoteEvents == ["ended", "began"] && !reconnect.coordinator.holdingAudioReconnect)
         precondition(!reconnect.window.isArmed && !FileManager.default.fileExists(atPath: reconnect.marker.path))
         precondition(reconnect.coordinator.audioRecoveryStatus.instruction?.contains("第 3 步") == true)
         reconnect.coordinator.handleConnect()
@@ -407,6 +423,17 @@ private final class Fixture {
         precondition(reconnect.coordinator.display.removals == 0)
         reconnect.disconnect()
         precondition(reconnect.coordinator.display.removals == 1)
+        precondition(remoteEvents == ["ended", "began", "ended"], "名称刷新或普通断开重复通知")
+
+        let manual = try Fixture(directory: root)
+        var localRestores = 0
+        manual.coordinator.onRestoreLocalDisplays = { localRestores += 1 }
+        manual.coordinator.restorePhysical()
+        precondition(localRestores == 1, "快捷键与设置共用的恢复入口必须恢复本地显示器")
+        manual.coordinator.setPaused(true)
+        precondition(localRestores == 2, "暂停自动调整必须取消本地无头模式")
+        manual.coordinator.setPaused(false)
+        precondition(localRestores == 2, "取消暂停不能再次触发手动恢复")
 
         let timeout = try Fixture(directory: root)
         timeout.arm()
@@ -618,6 +645,13 @@ private final class Fixture {
         precondition(restores(invalid))
         try Data("broken".utf8).write(to: root.appendingPathComponent("broken.json"))
         precondition(AudioReconnectLease.read(from: root.appendingPathComponent("broken.json")) == nil)
+        var power = WatchdogDisplayPower()
+        precondition(!power.shouldWait(asleep: nil, uptime: 1, grace: 10))
+        precondition(power.shouldWait(asleep: true, uptime: 2, grace: 10))
+        precondition(power.shouldWait(asleep: nil, uptime: 7, grace: 10))
+        precondition(!power.shouldWait(asleep: nil, uptime: 12, grace: 10) && power.heartbeatGraceUntil == 22)
+        precondition(power.shouldWait(asleep: true, uptime: 30, grace: 10))
+        precondition(!power.shouldWait(asleep: false, uptime: 31, grace: 10) && power.heartbeatGraceUntil == 41)
         print("PASS: audio reconnect preserves the same display, expires within 15 seconds, cancels on explicit actions, rejects invalid leases and never exempts watchdog heartbeat failures")
     }
 }

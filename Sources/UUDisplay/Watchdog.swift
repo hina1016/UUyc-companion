@@ -24,16 +24,26 @@ enum Watchdog {
         let appExecutable = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("UUDisplay")
         let sessionURL = ConfigStore.dir.appendingPathComponent("session.json")
         var lastHandoff: DisplayManager.InterruptedHandoff?
+        var power = WatchdogDisplayPower()
         while true {
             autoreleasepool {
                 Heartbeat.beat(Heartbeat.watchdogURL)
                 let pending = PhysicalDisplays.pending != nil
-                guard pending || FileManager.default.fileExists(atPath: sessionURL.path) else { lastHandoff = nil; uuGoneSince = nil; return }
+                let headlessOwnsBuiltin = HeadlessHardware.ownsBuiltin
+                guard pending || headlessOwnsBuiltin || FileManager.default.fileExists(atPath: sessionURL.path) else { lastHandoff = nil; uuGoneSince = nil; return }
 
+                let uptime = ProcessInfo.processInfo.systemUptime
+                if power.shouldWait(asleep: PhysicalDisplays.screensAsleep(), uptime: uptime, grace: appMaxAge) {
+                    lastHandoff = nil
+                    uuGoneSince = nil
+                    return
+                }
                 let hb = Heartbeat.read(Heartbeat.appURL)
                 let appExists = hb?.belongsToProcess(at: appExecutable) == true
                 let appHealthy = appExists && (hb?.age ?? .infinity) < appMaxAge
+                if appExists && !appHealthy && uptime < power.heartbeatGraceUntil { return }
                 if !appHealthy {
+                    // 本地模式的内屏有独立账本。正常的 UU 断开不触发这条恢复路径。
                     // 启用账本可能在撤屏前已经清空；只有本次交接中确实掉线的原屏才需要接手。
                     let handoff = DisplayManager.interruptedHandoff(at: sessionURL)
                     if let handoff, !appExists {
@@ -41,13 +51,14 @@ enum Watchdog {
                     }
                     lastHandoff = appExists ? nil : handoff
                     let missing = handoff?.missing.sorted() ?? []
-                    guard pending || !missing.isEmpty else { uuGoneSince = nil; return }
+                    guard pending || !missing.isEmpty || headlessOwnsBuiltin else { uuGoneSince = nil; return }
                     if appExists {
                         guard let latest = Heartbeat.read(Heartbeat.appURL), latest.pid == hb?.pid,
                               latest.age >= appMaxAge, latest.belongsToProcess(at: appExecutable) else { return }
                         Log.info("[看门狗] 主程序心跳超时 \(Int(latest.age)) 秒，强制结束 pid=\(latest.pid)")
                         kill(latest.pid, SIGKILL)
                     }
+                    if headlessOwnsBuiltin { _ = HeadlessHardware.restoreBuiltin(waitForLock: false) }
                     let retained = handoff.map { DisplayManager.retainInterruptedHandoff($0, at: sessionURL) } ?? false
                     guard pending || retained else { return }
                     DisplayManager.restorePhysical(reason: "看门狗：主程序\(appExists ? "卡死" : "不在")", sessionURL: sessionURL, waitForLock: false)

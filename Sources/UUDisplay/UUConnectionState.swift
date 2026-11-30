@@ -8,9 +8,9 @@ struct UUConnectionState {
     private var controller: String?
     private let debounce: TimeInterval = 1.5
 
-    mutating func update(overlay: Bool, controllers: [String]?, now: Date) -> Event? {
+    mutating func update(overlay: Bool, controllers: [String]?, now: Date, keepingConnected: Bool = false) -> Event? {
         let name = controllers?.first
-        if overlay || name != nil {
+        if overlay || name != nil || (connected && keepingConnected) {
             lastSeen = now
             if !connected {
                 connected = true

@@ -230,9 +230,9 @@ private final class Fixture {
         }
     }
 
-    func submit(_ ids: [CGDirectDisplayID] = [5], generation: Int, onInteraction: ((CGDirectDisplayID) -> Void)? = nil) {
+    func submit(_ ids: [CGDirectDisplayID] = [5], generation: Int, powerGeneration: Int = 0, onInteraction: ((CGDirectDisplayID) -> Void)? = nil) {
         currentGeneration = generation
-        recovery.request(ids, disconnectGeneration: generation, onInteraction: { [self] id in
+        recovery.request(ids, disconnectGeneration: generation, powerGeneration: powerGeneration, onInteraction: { [self] id in
             precondition(Thread.isMainThread)
             interactionIDs.append(id)
             actionsAtInteraction.append(actions)
@@ -240,12 +240,12 @@ private final class Fixture {
         }) { [self] in disconnected && currentGeneration == generation }
     }
 
-    func run(_ ids: [CGDirectDisplayID] = [5], generation: Int = 0, onInteraction: ((CGDirectDisplayID) -> Void)? = nil) {
+    func run(_ ids: [CGDirectDisplayID] = [5], generation: Int = 0, powerGeneration: Int = 0, onInteraction: ((CGDirectDisplayID) -> Void)? = nil) {
         actions = []
         Log.lines = []
         interactionIDs = []
         actionsAtInteraction = []
-        submit(ids, generation: generation, onInteraction: onInteraction)
+        submit(ids, generation: generation, powerGeneration: powerGeneration, onInteraction: onInteraction)
         // 工作队列从主线程复核连接，等待时继续交付主线程回调。
         var done = false
         queue.async { DispatchQueue.main.async { done = true } }
@@ -457,6 +457,11 @@ private final class Fixture {
         precondition(actions.isEmpty)
         quick.run(generation: 2)
         precondition(actions.last == "confirm", "快速重连后断开必须能在本轮撤屏前选择原屏")
+
+        elements[quick.helper]?.attributes[kAXWindowsAttribute] = [] as NSArray
+        elements[quick.center]?.attributes[kAXWindowsAttribute] = [quick.shield!] as NSArray
+        quick.run(generation: 2, powerGeneration: 2)
+        precondition(actions.last == "confirm", "唤醒不能沿用休眠前的选择器退避")
 
         let unowned = Fixture()
         unowned.eligibleIDs = [3]

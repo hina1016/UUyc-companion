@@ -8,3 +8,4 @@ __pycache__/
 scripts/video
 docs/video
 *.md
+!docs/HEADLESS.md

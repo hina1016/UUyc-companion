@@ -23,6 +23,7 @@ final class OfflineDisplayRecovery {
     private var lastAttempt: [CGDirectDisplayID: TimeInterval] = [:]
     private var lastReport: [CGDirectDisplayID: (time: TimeInterval, reason: String)] = [:]
     private var lastDisconnectGeneration: Int?
+    private var lastPowerGeneration: Int?
     private var verifiedHardware: [CGDirectDisplayID: (CGDirectDisplayID) -> Bool] = [:]
 
     init(application: @escaping (String) -> AXUIElement? = OfflineDisplayRecovery.applicationElement,
@@ -44,14 +45,15 @@ final class OfflineDisplayRecovery {
         self.queue = queue
     }
 
-    func request(_ ids: [CGDirectDisplayID], disconnectGeneration: Int = 0,
+    func request(_ ids: [CGDirectDisplayID], disconnectGeneration: Int = 0, powerGeneration: Int = 0,
                  onInteraction: @escaping (CGDirectDisplayID) -> Void = { _ in }, whileDisconnected: @escaping () -> Bool) {
         guard !ids.isEmpty else { return }
         requestLock.lock()
         // 旧一轮 AX 可能还在返回。只保留最新请求，等它结束后立即处理，不占用主线程。
         latestRequest = {
             // 相邻两次真实断开可能不到 30 秒，每次都需要在虚拟屏撤销前处理。
-            if self.lastDisconnectGeneration != disconnectGeneration {
+            if self.lastDisconnectGeneration != disconnectGeneration || self.lastPowerGeneration != powerGeneration {
+                self.lastPowerGeneration = powerGeneration
                 self.lastDisconnectGeneration = disconnectGeneration
                 self.lastAttempt.removeAll()
                 self.lastReport.removeAll()

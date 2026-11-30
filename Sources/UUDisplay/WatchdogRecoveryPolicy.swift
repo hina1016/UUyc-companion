@@ -11,3 +11,22 @@ enum WatchdogRecoveryPolicy {
         return true
     }
 }
+
+/// 没有在线屏时无法判断是否熄屏。短暂沿用明确的休眠样本，然后恢复兜底，避免永久等待。
+struct WatchdogDisplayPower {
+    private var lastSleep: TimeInterval?
+    private(set) var heartbeatGraceUntil: TimeInterval = 0
+
+    mutating func shouldWait(asleep: Bool?, uptime: TimeInterval, grace: TimeInterval) -> Bool {
+        if asleep == true {
+            lastSleep = uptime
+            return true
+        }
+        if let lastSleep {
+            if asleep == nil && uptime - lastSleep < grace { return true }
+            heartbeatGraceUntil = uptime + grace
+            self.lastSleep = nil
+        }
+        return false
+    }
+}

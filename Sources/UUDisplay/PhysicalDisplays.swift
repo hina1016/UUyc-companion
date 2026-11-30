@@ -62,6 +62,14 @@ enum PhysicalDisplays {
 
     static var available: Bool { setEnabled != nil }
 
+    static func configureEnabled(_ cfg: CGDisplayConfigRef?, _ id: CGDirectDisplayID, _ enabled: Bool) -> CGError {
+        setEnabled?(cfg, id, enabled) ?? .failure
+    }
+
+    static func onlineDisplayIDs() -> Set<CGDirectDisplayID>? {
+        OutputSnapshot.displayIDs(CGGetOnlineDisplayList)
+    }
+
     /// 分拆事务时显示拓扑会在两次提交之间变化。本次读到的硬件字段必须继续匹配。
     private struct TransactionIdentity {
         let id: CGDirectDisplayID
@@ -131,6 +139,14 @@ enum PhysicalDisplays {
         }
     }
 
+    /// 包含独占时唯一在线的虚拟屏。查询失败或空列表不能证明全局休眠。
+    static func screensAsleep() -> Bool? {
+        guard let online = OutputSnapshot.displayIDs(CGGetOnlineDisplayList), !online.isEmpty else { return nil }
+        let states = online.map { CGDisplayIsAsleep($0) }
+        if states.contains(0) { return false }
+        return states.allSatisfy { $0 == 1 } ? true : nil
+    }
+
     static func hasOutput(_ id: CGDirectDisplayID) -> Bool {
         OutputSnapshot()?.hasOutput(id) == true
     }
@@ -165,8 +181,12 @@ enum PhysicalDisplays {
         return nil
     }
 
+    static func displayInfo(_ id: CGDirectDisplayID) -> [String: Any]? {
+        readDisplayInfo?(id)?.takeRetainedValue() as? [String: Any]
+    }
+
     static func isExternalWiredDisplay(_ id: CGDirectDisplayID) -> Bool {
-        isExternalWiredDisplay(id) { readDisplayInfo?($0)?.takeRetainedValue() as? [String: Any] }
+        isExternalWiredDisplay(id, info: displayInfo)
     }
 
     /// 当前已注册的空接线端也有显示 ID 和 1×1 模式。任意字段未知时保留为未识别的旧设备。

@@ -15,6 +15,10 @@ final class Coordinator {
     private let audioCapture: AudioCaptureMonitor
     private var audioRecoveryOutcome: AudioRecoveryStatus.Outcome?
     var onShowAudioRecovery: (() -> Void)?
+    var onRemoteBegan: (() -> Void)?
+    var onRemoteEnded: (() -> Void)?
+    var onRestoreLocalDisplays: (() -> Void)?
+    var holdingAudioReconnect: Bool { audioReconnect.isArmed }
 
     /// 状态变化时通知菜单栏刷新
     var onChange: (() -> Void)?
@@ -123,13 +127,15 @@ final class Coordinator {
         display.recoverOfflineDisplays = { [weak self] displays in
             guard let self else { return }
             let generation = self.disconnectGeneration
+            let powerGeneration = self.display.powerGeneration
             let disconnected = { [weak self] in
                 guard let self else { return false }
-                return self.disconnectGeneration == generation && !self.connected && !self.shuttingDown
+                return self.disconnectGeneration == generation && self.display.powerGeneration == powerGeneration
+                    && !self.display.screensAsleep && !self.connected && !self.shuttingDown
                     && !self.audioReconnect.isArmed && UUReader.isTrusted && (generation > 0 || self.monitor.hasConfirmedIdle)
             }
             guard disconnected() else { return }
-            self.offlineDisplayRecovery.request(displays, disconnectGeneration: generation, onInteraction: { [weak self] id in
+            self.offlineDisplayRecovery.request(displays, disconnectGeneration: generation, powerGeneration: powerGeneration, onInteraction: { [weak self] id in
                 guard disconnected() else { return }
                 self?.display.nativeRecoveryStarted(for: id)
             }, whileDisconnected: disconnected)
@@ -182,6 +188,7 @@ final class Coordinator {
     // MARK: - 事件
 
     func handleConnect(observedName: String? = nil) {
+        if !sessionStarted { onRemoteBegan?() }
         guard !shuttingDown, !store.config.paused else { return }
         if let simulatedName {
             stopNameLookup()
@@ -235,6 +242,7 @@ final class Coordinator {
 
     func handleDisconnect() {
         disconnectGeneration += 1
+        onRemoteEnded?()
         sessionStarted = false
         controllerReadTiming = nil
         audioRecoveryNotice = nil
@@ -246,7 +254,7 @@ final class Coordinator {
             Log.info("声音恢复：远程已断开，暂时保留同一虚拟屏等待重连")
         } else {
             audioReconnect.cancel()
-            display.remove()
+            display.remove(forRemoteDisconnect: true)
         }
         controllerName = nil
         notifyChange()
@@ -301,6 +309,7 @@ final class Coordinator {
     func setPaused(_ paused: Bool) {
         store.config.paused = paused
         if paused {
+            onRestoreLocalDisplays?()
             sessionStarted = false
             controllerName = nil
             cancelAudioRecovery()
@@ -345,6 +354,7 @@ final class Coordinator {
     /// 快捷键 ⌃⌥⌘9 / 菜单：立即恢复物理屏
     func restorePhysical() {
         Log.info("手动恢复物理屏")
+        onRestoreLocalDisplays?()
         cancelAudioRecovery()
         display.restorePhysicalNow()
         notifyChange()
