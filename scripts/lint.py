@@ -25,8 +25,9 @@ LEGACY_UNNAMED_FILES = {
     "Sources/UUDisplay/SetupWizard.swift",
 }
 AGENTS_MD_BUDGET = 1024
-# 只跟踪这些 Markdown：其余说明文档在 tools/agent-eval 的消融评测中没有带来收益，已删除。
-MARKDOWN_ALLOWLIST = {"README.md", "AGENTS.md"}
+# 只跟踪这些 Markdown：README.md 与 docs/HEADLESS.md 写给用户，AGENTS.md 是唯一的代理指令。
+# 其余说明文档在 tools/agent-eval 的消融评测中没有带来收益，已删除。
+MARKDOWN_ALLOWLIST = {"README.md", "AGENTS.md", "docs/HEADLESS.md"}
 PATH_PREFIXES = ("Sources", "scripts", "tests", "docs", "Assets", "Vendor", ".github")
 TEXT_SUFFIXES = {".swift", ".sh", ".py", ".md", ".txt", ".yml", ".yaml", ".h", ".m"}
 SKIP_DIRS = {".git", ".build", ".swiftpm", "build", "dist", "__pycache__"}
@@ -184,8 +185,8 @@ class Lint:
         for rel in files:
             if rel.endswith(".md") and rel not in MARKDOWN_ALLOWLIST:
                 self.error(rel, 1, "md-allowlist",
-                           "不再新增说明文档：能写成检查的放进 scripts/lint.py 或测试；确需保留的文字先通过 "
-                           "tools/agent-eval 的消融评测，再加入 MARKDOWN_ALLOWLIST")
+                           "不再新增说明文档：能写成检查的放进 scripts/lint.py 或测试；给代理看的文字先通过 "
+                           "tools/agent-eval 的消融评测，给用户看的指南从 README 链接，再加入 MARKDOWN_ALLOWLIST")
 
 
 def glob_escape(name):

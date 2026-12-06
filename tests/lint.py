@@ -95,6 +95,7 @@ class LintTests(unittest.TestCase):
     def test_markdown_is_limited_to_the_allowlist(self):
         self.write("README.md", "说明\n")
         self.write("AGENTS.md", "- 规则\n")
+        self.write("docs/HEADLESS.md", "指南\n")
         self.assertEqual(self.rules(), [])
         self.write("docs/NOTES.md", "笔记\n")
         self.assertEqual(self.rules(), ["md-allowlist"])

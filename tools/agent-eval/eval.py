@@ -133,10 +133,10 @@ def build_snapshot(condition, dest):
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         (dest / rel).write_bytes(subprocess.run(["git", "show", f"{BASELINE}:{rel}"], cwd=REPO, capture_output=True, check=True).stdout)
     lint = dest / "scripts/lint.py"
-    # 快照要能容纳被测文字：放宽 AGENTS.md 字节上限，并允许被测文档存在。
-    allowed = ", ".join(repr(rel) for rel in ["README.md", "AGENTS.md", *DOCS["domain"], *DOCS["catalog"]])
+    # 快照要能容纳被测文字：放宽 AGENTS.md 字节上限，并在仓库现有的白名单上加入被测文档。
+    tested = ", ".join(repr(rel) for rel in [*DOCS["domain"], *DOCS["catalog"]])
     text = re.sub(r"AGENTS_MD_BUDGET = \d+", "AGENTS_MD_BUDGET = 4096", lint.read_text())
-    lint.write_text(re.sub(r"MARKDOWN_ALLOWLIST = \{[^}]*\}", lambda _: "MARKDOWN_ALLOWLIST = {%s}" % allowed, text))
+    lint.write_text(re.sub(r"MARKDOWN_ALLOWLIST = \{([^}]*)\}", lambda m: "MARKDOWN_ALLOWLIST = {%s, %s}" % (m.group(1), tested), text))
     apply_condition(dest, condition)
     env = {**os.environ, "GIT_AUTHOR_DATE": "2026-12-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-12-01T00:00:00Z"}
     sh(["git", "init", "-q", "-b", "main"], cwd=dest, check=True)

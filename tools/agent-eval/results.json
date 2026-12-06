@@ -46,7 +46,7 @@
   "Transcript parser crashed on 6 runs (string-valued message events); fixed before scoring them. No scored number depends on it.",
   "Mutation check: registered code gave 0 to all 9 T1 runs (an unchanged old suite passes on the old code and counted as a miss); the registered text implies 0.5 for all 9. Constant across T1 runs, so medians shift equally and every delta and decision is unchanged. Primary analysis uses the registered code; eval.py now counts only suites the agent changed.",
   "Ceiling: C's medians (T1 8.7, T2 9.55) leave less than 2 points of headroom, so no larger condition could have cleared +2. These tasks cannot show text helping; they do show it was not needed.",
-  "Post-eval harness changes (after all scores and verdicts): snapshots pinned to baseline 0f56ac9, mutation fix, two hook patterns narrowed, snapshot lint allowlist."
+  "Post-eval harness changes (after all scores and verdicts): snapshots pinned to baseline 0f56ac9, mutation fix, two hook patterns narrowed, snapshot lint allowlist (extends the repository's own allowlist, so user guides such as docs/HEADLESS.md survive)."
  ],
  "runs": [
   {
