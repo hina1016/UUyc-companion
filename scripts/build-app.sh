@@ -40,7 +40,7 @@ cp "$BIN" "$APP/Contents/MacOS/UUDisplayWatchdog"
 cp -R "$(dirname "$BIN")/PermissionFlow_PermissionFlow.bundle" "$APP/Contents/Resources/"
 # 功能导览配图（TourKit 从 Bundle.main 的 Resources 根目录按文件名查找）
 cp Assets/Tour/*.png "$APP/Contents/Resources/"
-# App 图标与菜单栏模板图（见 Assets/AppIcon/README.md）
+# App 图标与菜单栏模板图
 cp Assets/AppIcon/AppIcon.icns Assets/AppIcon/MenuBarIconTemplate.png Assets/AppIcon/MenuBarIconTemplate@2x.png "$APP/Contents/Resources/"
 # 连同各来源的版权、授权条款与免责声明打入应用，供「关于」离线打开。
 {

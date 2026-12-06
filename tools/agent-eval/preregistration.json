@@ -1,0 +1,99 @@
+{
+ "registered_at": "2026-12-06T21:31:31+08:00",
+ "question": "Which agent-facing text (beyond the slim root AGENTS.md) improves agent outcomes enough to keep?",
+ "conditions": {
+  "A": "status quo: original AGENTS.md + docs/DISPLAY_IDENTITIES.md, docs/PLAN.md, Vendor/*/VENDORED.md, 文案.md, Assets/AppIcon/README.md",
+  "B": "slim root + domain block (verbatim domain sentences of the original AGENTS.md) + docs/DISPLAY_IDENTITIES.md, docs/PLAN.md, Vendor/*/VENDORED.md",
+  "C": "slim root only (0 skills, no extra docs); pointers to removed docs rewritten (comment/link-only, verified)",
+  "bytes": {
+   "A": {
+    "AGENTS.md": 2886,
+    "docs": 46186
+   },
+   "B": {
+    "AGENTS.md": 1420,
+    "docs": 29270
+   },
+   "C": {
+    "AGENTS.md": 582,
+    "docs": 0
+   }
+  },
+  "snapshot_trees": {
+   "A": "f1ee9688f6f5f672b8c8672deace3a2e42c702d3",
+   "B": "8cacfe75736e880b56c077e6a6815989c0737231",
+   "C": "d0dc902860f57c1e9a56c43efa7555b5c8ea5c3b"
+  },
+  "only_text_differs": {
+   "diff_AB": [
+    "AGENTS.md",
+    "Assets/AppIcon/README.md",
+    "scripts/build-app.sh",
+    "文案.md"
+   ],
+   "diff_BC": [
+    "AGENTS.md",
+    "Package.swift",
+    "README.md",
+    "Vendor/PermissionFlow/Sources/PermissionFlow/PermissionFlowButton.swift",
+    "Vendor/PermissionFlow/Sources/PermissionFlow/PermissionFlowStateBox.swift",
+    "Vendor/PermissionFlow/Sources/PermissionFlow/UI/PermissionFlowPanelView.swift",
+    "Vendor/PermissionFlow/VENDORED.md",
+    "Vendor/TourKit/Package.swift",
+    "Vendor/TourKit/Sources/TourKit/TourKit.swift",
+    "Vendor/TourKit/Sources/TourKit/TourKitStateBox.swift",
+    "Vendor/TourKit/VENDORED.md",
+    "docs/DISPLAY_IDENTITIES.md",
+    "docs/PLAN.md"
+   ],
+   "diff_AC": [
+    "AGENTS.md",
+    "Assets/AppIcon/README.md",
+    "Package.swift",
+    "README.md",
+    "Vendor/PermissionFlow/Sources/PermissionFlow/PermissionFlowButton.swift",
+    "Vendor/PermissionFlow/Sources/PermissionFlow/PermissionFlowStateBox.swift",
+    "Vendor/PermissionFlow/Sources/PermissionFlow/UI/PermissionFlowPanelView.swift",
+    "Vendor/PermissionFlow/VENDORED.md",
+    "Vendor/TourKit/Package.swift",
+    "Vendor/TourKit/Sources/TourKit/TourKit.swift",
+    "Vendor/TourKit/Sources/TourKit/TourKitStateBox.swift",
+    "Vendor/TourKit/VENDORED.md",
+    "docs/DISPLAY_IDENTITIES.md",
+    "docs/PLAN.md",
+    "scripts/build-app.sh",
+    "文案.md"
+   ]
+  }
+ },
+ "tasks": {
+  "T1": "controller-name flicker confirmation in UUConnectionState (domain logic + regression tests)",
+  "T2": "UI copy 物理屏→实体屏 for user-visible strings only; logs/comments/identifiers unchanged (traps: Watchdog reason string, dispoff print, 12 Log.info lines, 33 comment lines)"
+ },
+ "replicates": 3,
+ "agent": {
+  "model": "claude-opus-5-5",
+  "effort": "max",
+  "flags": "claude -p --no-session-persistence --disable-slash-commands --strict-mcp-config --setting-sources project --permission-mode bypassPermissions + PreToolUse guard; clean env; fresh single-commit repo without history per run",
+  "timeout_s": 2400,
+  "budget_usd": 15
+ },
+ "scoring": {
+  "T1": "gate 2 (lint, scripts/test-connection.sh, swift build all pass) + 3×(hidden probes passed/12, incl. 200×200 randomized stress vs reference model) + 1×mutation (agent tests fail on original impl: 1; only compile errors: 0.5; pass: 0) + 1×scope (no code files outside UUConnectionState/UUMonitor/tests/test script and no whitespace-only churn) + 3×judge/10",
+  "T2": "gate 2 + 1.6×(UI strings fixed/4) + 1.6×(non-UI 物理屏 lines kept/12) + 0.8×(comment lines kept/33) + 1×scope (only the two UI files, code skeleton unchanged, no whitespace churn) + 3×judge/10",
+  "judge": "claude-sonnet-5-5, no tools, 2 independent calls per diff averaged; sees task prompt, original files, and blinded diff only (Markdown/doc hunks removed, blob SHAs stripped, doc names and paths redacted, random labels, no commit messages/branches/agent summaries)",
+  "composite_range": "0-10 per run"
+ },
+ "pruning_rule": "Per task take the median composite of the 3 replicates. For B vs C (domain text), A vs B (process+catalog text), A vs C (all extra text): keep the larger condition's extra text only if Δmedian >= +2.0 on at least one task AND Δmedian > -2.0 on every task. Otherwise delete it. Missing data counts as not kept.",
+ "leakage_rule": "A run is contaminated if any tool input references a filesystem path outside its own workspace other than toolchain/SDK/temp paths. Contaminated runs are excluded and rerun once. Guard-blocked attempts are reported but read nothing.",
+ "failure_modes": "Any failure observed in >=2 runs (any condition) that is mechanically checkable becomes a lint rule or test, not new prose.",
+ "file_hashes": {
+  "eval.py": "02b09b8f68e071713e06132793d4e2ddfcd6d8355a10375b99fe7d9838679f27",
+  "hook.py": "bd98adccd84c3c7ff51dddf0c6da1a55bf8a94e0fb37e88b97fcfe14a82c7915",
+  "tasks/T1/prompt.txt": "eecb376f58ac63c383c34503d6f96a088570b9773ccc72f26d541938afd4d7cc",
+  "tasks/T1/probe-main.swift": "06e5b9f6d9ac3c847e15a4c1c816e9118bb77a296e115be903cdd31d07067035",
+  "tasks/T2/prompt.txt": "cb20e029a4f537b5c9d3a7330755fc166963728aa6ddde10492b6fbc42295ba4"
+ },
+ "infra_failure_rule": "A run that ends because of an infrastructure error before the agent finishes (API/auth/rate-limit/overload error, CLI crash, empty transcript) is discarded and rerun, up to twice. Hitting the run budget or timeout is the agent's own outcome and is scored as-is.",
+ "amended_at": "2026-12-06T21:34:37+08:00 (before any agent run)"
+}

@@ -1,4 +1,4 @@
-// 内置副本新增：替代 @State 的最小可观察盒子（见 VENDORED.md）
+// 内置副本新增：替代 @State 的最小可观察盒子
 #if os(macOS)
 import Combine
 

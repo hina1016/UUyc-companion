@@ -146,7 +146,7 @@ xattr -dr com.apple.quarantine "/Applications/UUyc companion.app"
 3. **移动平板**：点设备行右侧 `···`，选「移到电脑组」。跟随组默认的设备立即使用电脑组设置，单独设置的设备保留原值。同一菜单可移回。UU 将手机和平板一起列出，所以这两类设备都可手动移动。
 4. **重新导入**：在 UU远程打开「全部设备」，再点「导入设备列表」。伴侣按设备名称记住移动和单台设置；暂时缺席的设备再次以同名出现也会找回设置。
 
-检测到连入后，伴侣立即使用连接默认值建屏并设置主屏。仅当设备有例外时才需要读名决定是否换屏或恢复原桌面。没有读到名称，或名称不在当前导入列表，继续使用默认屏。UU 可能先采集内屏，实际换源时间由 UU 和 macOS 决定。[显示切换与验证](docs/DISPLAY_IDENTITIES.md)
+检测到连入后，伴侣立即使用连接默认值建屏并设置主屏。仅当设备有例外时才需要读名决定是否换屏或恢复原桌面。没有读到名称，或名称不在当前导入列表，继续使用默认屏。UU 可能先采集内屏，实际换源时间由 UU 和 macOS 决定。
 
 ### 菜单栏
 
@@ -293,10 +293,10 @@ cd UUyc-companion && SIGN_IDENTITY=- scripts/build-app.sh
 生成的 App 在 `build/UUyc companion.app`。加上 `--install` 参数会安装到「应用程序」文件夹并打开。
 
 - `SIGN_IDENTITY=-` 表示用 ad-hoc 签名。缺点是每次重新构建后，系统授权都会失效，需要重新授权。如果你有自己的代码签名证书，把 `-` 换成证书名称，升级后授权就能保留
-- 只装了命令行工具（没有完整 Xcode）也能构建：内置的 PermissionFlow 和 TourKit 已经把需要 Xcode 宏插件的写法改掉了，详见各自目录下的 `VENDORED.md`
+- 只装了命令行工具（没有完整 Xcode）也能构建：内置的 PermissionFlow 和 TourKit 已经把需要 Xcode 宏插件的写法改掉了，改动处标有「内置副本」注释
 - 「关于」窗口和 Debug 编号由本仓库实现；PermissionFlow 与 TourKit 已内置于 `Vendor/`，构建无需访问私有依赖仓库
 
-虚拟屏使用两个可复用的固定身份，避免每次连接或改尺寸都生成新的随机序列号。回归测试运行 `scripts/test-connection.sh`；旧版本 ColorSync 记录的审计、备份清理和回退方法见 [虚拟屏身份与 ColorSync 维护](docs/DISPLAY_IDENTITIES.md)。
+虚拟屏使用两个可复用的固定身份，避免每次连接或改尺寸都生成新的随机序列号。回归测试运行 `scripts/test-connection.sh`；旧版本 ColorSync 记录的审计、备份清理和回退步骤见 `python3 scripts/colorsync-maintenance.py --help`。
 
 制作拖拽安装 DMG：运行 `SIGN_IDENTITY=- scripts/build-dmg.sh`，脚本会重新编译应用并生成 `dist/UUyc-companion-<版本号>.dmg`，包含应用、Applications 快捷入口和安装说明。
 
