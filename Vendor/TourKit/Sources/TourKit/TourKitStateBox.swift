@@ -1,4 +1,4 @@
-// 内置副本新增：替代 `@State`（Command Line Tools 环境缺少 SwiftUIMacros 宏插件），见 VENDORED.md
+// 内置副本新增：替代 `@State`（Command Line Tools 环境缺少 SwiftUIMacros 宏插件）
 import Combine
 
 final class TourKitStateBox<Value>: ObservableObject {

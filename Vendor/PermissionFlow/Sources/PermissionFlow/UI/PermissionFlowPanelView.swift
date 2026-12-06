@@ -122,7 +122,7 @@ struct PermissionFlowPanelView: View {
 private struct HeaderDirectionIcon: View {
     let isDragging: Bool
 
-    // 内置副本改动：避免 @State 触发 SwiftUIMacros（仅 Xcode 提供），见 VENDORED.md
+    // 内置副本改动：避免 @State 触发 SwiftUIMacros（仅 Xcode 提供）
     @StateObject private var wiggleBox = PermissionFlowStateBox(false)
     @StateObject private var scaleBox = PermissionFlowStateBox(false)
     private var wigglePhase: Bool {

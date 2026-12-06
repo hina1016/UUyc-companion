@@ -7,7 +7,7 @@ import SwiftUI
 public struct PermissionFlowButton: View {
     @Environment(\.locale) var locale
     @StateObject private var controller: PermissionFlowController
-    // 内置副本改动：@State 在 macOS 27 SDK 下展开为 SwiftUIMacros（仅 Xcode 提供），改用 @StateObject 盒子，见 VENDORED.md
+    // 内置副本改动：@State 在 macOS 27 SDK 下展开为 SwiftUIMacros（仅 Xcode 提供），改用 @StateObject 盒子
     @StateObject private var buttonStateBox: PermissionFlowStateBox<PermissionFlowButtonState>
     private var buttonState: PermissionFlowButtonState {
         get { buttonStateBox.value }

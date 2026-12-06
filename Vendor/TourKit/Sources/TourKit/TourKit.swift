@@ -65,7 +65,7 @@ public struct TourSlideshowView: View {
     let onFinish: (() -> Void)?
     let onClose: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
-    // 内置副本改动：原为 `@State var currentIndex: Int`，见 VENDORED.md
+    // 内置副本改动：原为 `@State var currentIndex: Int`
     @StateObject private var currentIndexBox: TourKitStateBox<Int>
     var currentIndex: Int {
         get { currentIndexBox.value }

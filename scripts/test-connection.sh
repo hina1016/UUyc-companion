@@ -1,6 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 scripts/lint.py
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 swiftc Sources/UUDisplay/Config.swift tests/device-groups-main.swift -o "$TEST_DIR/device-group-tests"
@@ -33,3 +34,5 @@ swiftc Sources/UUDisplay/AudioCaptureState.swift Sources/UUDisplay/AudioCaptureM
 "$TEST_DIR/audio-capture-tests"
 python3 tests/reconnect-audio.py
 python3 tests/colorsync-maintenance.py
+python3 tests/lint.py
+python3 tests/agent-eval-hook.py

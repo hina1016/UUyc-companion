@@ -229,8 +229,19 @@ def apply_plan(output, rollback=False):
     return len(manifest["removed"])
 
 
+RUNBOOK = """\
+步骤（先断开远程，完全退出应用与探测工具）：
+  1. 审计：sudo python3 scripts/colorsync-maintenance.py audit；healthcheck --timeout 10 检查颜色服务
+  2. 预览：sudo python3 scripts/colorsync-maintenance.py prepare --output /private/tmp/uuyc-colorsync-plan
+     （输出目录须不存在；只写 backup.plist / cleaned.plist / manifest.json，系统缓存不变）
+  3. 应用：核对预览后 killall colorsync.useragent，再 sudo ... apply --plan <目录>；之后重新审计与 healthcheck
+  4. 回退：同样先退出应用并停止颜色代理，sudo ... rollback --plan <目录>；备份保留到验证结束
+只删除离线、名称属于 UUyc companion / UUDisplay 且引用文件均缺失的记录；缓存结构变化时应重新分析，不要放宽筛选条件。"""
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=RUNBOOK,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("audit", "prepare"):
         child = commands.add_parser(command)
